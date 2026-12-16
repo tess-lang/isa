@@ -1,0 +1,587 @@
+;;; Structured `aarch64` (ARMv8-A A64) instruction representation, enums, errors, and formatting options.
+
+reg = ~/aarch64/reg
+
+;;; ARMv8-A 4-bit condition code (`0..15`).
+public Cond = enum [/attr/backing U8] {
+    .eq = 0
+    .ne = 1
+    .cs = 2
+    .cc = 3
+    .mi = 4
+    .pl = 5
+    .vs = 6
+    .vc = 7
+    .hi = 8
+    .ls = 9
+    .ge = 10
+    .lt = 11
+    .gt = 12
+    .le = 13
+    .al = 14
+    .nv = 15
+}
+
+private cond_names : array 16 (ptr 'Constant slice U8) = [
+    "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc"
+    "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"
+]
+
+;;; Converts a raw 4-bit condition code (`0..15`) into `Cond`.
+public condFromU8 = fun v: U8 -> Cond.
+    /unsafe/eraseAction (/refl/bitCast Cond (v band 15))
+
+;;; Returns the canonical ARM UAL lowercase condition suffix (`"eq"`, `"ne"`, ...).
+public condName = fun c: Cond -> ptr 'Constant slice U8.
+    cond_names[USize (U8 c)]
+
+;;; Returns the inverted condition code (flips bit 0).
+public condInvert = fun c: Cond -> Cond.
+    condFromU8 ((U8 c) bxor 1)
+
+;;; Shifted-register shift type (`0..3`).
+public ShiftKind = enum [/attr/backing U8] {
+    .lsl = 0
+    .lsr = 1
+    .asr = 2
+    .ror = 3
+}
+
+;;; Returns the lowercase ARM UAL shift name.
+public shiftName = fun s: ShiftKind -> ptr 'Constant slice U8.
+    match s.
+        .lsl => "lsl"
+        .lsr => "lsr"
+        .asr => "asr"
+        .ror => "ror"
+
+;;; Extended-register extension mode (`0..7`).
+public ExtendKind = enum [/attr/backing U8] {
+    .uxtb = 0
+    .uxth = 1
+    .uxtw = 2
+    .uxtx = 3
+    .sxtb = 4
+    .sxth = 5
+    .sxtw = 6
+    .sxtx = 7
+}
+
+private extend_names : array 8 (ptr 'Constant slice U8) = [
+    "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"
+]
+
+;;; Converts a raw 3-bit extension code (`0..7`) into `ExtendKind`.
+public extendFromU8 = fun v: U8 -> ExtendKind.
+    /unsafe/eraseAction (/refl/bitCast ExtendKind (v band 7))
+
+;;; Returns the lowercase ARM UAL extend specifier name.
+public extendName = fun e: ExtendKind -> ptr 'Constant slice U8.
+    extend_names[USize (U8 e)]
+
+;;; Load/Store addressing mode.
+public AddrMode = enum [/attr/backing U8] {
+    .uoff = 0
+    .unscaled = 1
+    .pre = 2
+    .post = 3
+    .reg_off = 4
+    .signed_off = 5
+    .literal = 6
+}
+
+;;; Memory barrier domain/access option (4-bit `CRm` encoding).
+public BarrierOpt = enum [/attr/backing U8] {
+    .oshld = 1
+    .oshst = 2
+    .osh = 3
+    .nshld = 5
+    .nshst = 6
+    .nsh = 7
+    .ishld = 9
+    .ishst = 10
+    .ish = 11
+    .ld = 13
+    .st = 14
+    .sy = 15
+}
+
+;;; Returns the canonical ARM UAL barrier option name (or `null` for raw `#imm` fallback).
+public barrierOptName = fun crm: U8 -> opt ptr 'Constant slice U8.
+    if crm == 1. "oshld"
+    else if crm == 2. "oshst"
+    else if crm == 3. "osh"
+    else if crm == 5. "nshld"
+    else if crm == 6. "nshst"
+    else if crm == 7. "nsh"
+    else if crm == 9. "ishld"
+    else if crm == 10. "ishst"
+    else if crm == 11. "ish"
+    else if crm == 13. "ld"
+    else if crm == 14. "st"
+    else if crm == 15. "sy"
+    else null
+
+;;; Canonical AArch64 opcode enum.
+public Op = enum [/attr/backing U16] {
+    ;; Data processing - Immediate (0..16)
+    .adr = 0
+    .adrp = 1
+    .add_imm = 2
+    .adds_imm = 3
+    .sub_imm = 4
+    .subs_imm = 5
+    .and_imm = 6
+    .orr_imm = 7
+    .eor_imm = 8
+    .ands_imm = 9
+    .movn = 10
+    .movz = 11
+    .movk = 12
+    .sbfm = 13
+    .bfm = 14
+    .ubfm = 15
+    .extr = 16
+
+    ;; Branches, exceptions & system (17..46)
+    .b = 17
+    .bl = 18
+    .b_cond = 19
+    .cbz = 20
+    .cbnz = 21
+    .tbz = 22
+    .tbnz = 23
+    .br = 24
+    .blr = 25
+    .ret = 26
+    .svc = 27
+    .hvc = 28
+    .smc = 29
+    .brk = 30
+    .hlt = 31
+    .udf = 32
+    .nop = 33
+    .yield = 34
+    .wfe = 35
+    .wfi = 36
+    .sev = 37
+    .sevl = 38
+    .csdb = 39
+    .bti = 40
+    .clrex = 41
+    .dsb = 42
+    .dmb = 43
+    .isb = 44
+    .mrs = 45
+    .msr = 46
+
+    ;; Loads & stores: literal, pair, GP & FP single (47..78)
+    .ldr_lit = 47
+    .ldrsw_lit = 48
+    .ldr_fp_lit = 49
+    .stp = 50
+    .ldp = 51
+    .ldpsw = 52
+    .stnp = 53
+    .ldnp = 54
+    .stp_fp = 55
+    .ldp_fp = 56
+    .stnp_fp = 57
+    .ldnp_fp = 58
+    .strb = 59
+    .ldrb = 60
+    .ldrsb = 61
+    .strh = 62
+    .ldrh = 63
+    .ldrsh = 64
+    .str = 65
+    .ldr = 66
+    .ldrsw = 67
+    .sturb = 68
+    .ldurb = 69
+    .ldursb = 70
+    .sturh = 71
+    .ldurh = 72
+    .ldursh = 73
+    .stur = 74
+    .ldur = 75
+    .ldursw = 76
+    .str_fp = 77
+    .ldr_fp = 78
+    .stur_fp = 79
+    .ldur_fp = 80
+
+    ;; Exclusives (LL/SC) & acquire/release loads/stores (81..102)
+    .stxrb = 81
+    .ldxrb = 82
+    .stxrh = 83
+    .ldxrh = 84
+    .stxr = 85
+    .ldxr = 86
+    .stlxrb = 87
+    .ldaxrb = 88
+    .stlxrh = 89
+    .ldaxrh = 90
+    .stlxr = 91
+    .ldaxr = 92
+    .stxp = 93
+    .ldxp = 94
+    .stlxp = 95
+    .ldaxp = 96
+    .stlrb = 97
+    .ldarb = 98
+    .stlrh = 99
+    .ldarh = 100
+    .stlr = 101
+    .ldar = 102
+
+    ;; ARMv8.1 LSE Atomics (103..150)
+    .cas = 103
+    .casa = 104
+    .casl = 105
+    .casal = 106
+    .casb = 107
+    .casab = 108
+    .caslb = 109
+    .casalb = 110
+    .cash = 111
+    .casah = 112
+    .caslh = 113
+    .casalh = 114
+    .swp = 115
+    .swpa = 116
+    .swpl = 117
+    .swpal = 118
+    .ldadd = 119
+    .ldadda = 120
+    .ldaddl = 121
+    .ldaddal = 122
+    .ldclr = 123
+    .ldclra = 124
+    .ldclrl = 125
+    .ldclral = 126
+    .ldeor = 127
+    .ldeora = 128
+    .ldeorl = 129
+    .ldeoral = 130
+    .ldset = 131
+    .ldseta = 132
+    .ldsetl = 133
+    .ldsetal = 134
+    .ldsmax = 135
+    .ldsmaxa = 136
+    .ldsmaxl = 137
+    .ldsmaxal = 138
+    .ldsmin = 139
+    .ldsmina = 140
+    .ldsminl = 141
+    .ldsminal = 142
+    .ldumax = 143
+    .ldumaxa = 144
+    .ldumaxl = 145
+    .ldumaxal = 146
+    .ldumin = 147
+    .ldumina = 148
+    .lduminl = 149
+    .lduminal = 150
+
+    ;; Data processing - Register (151..206)
+    .and_reg = 151
+    .bic_reg = 152
+    .orr_reg = 153
+    .orn_reg = 154
+    .eor_reg = 155
+    .eon_reg = 156
+    .ands_reg = 157
+    .bics_reg = 158
+    .add_reg = 159
+    .adds_reg = 160
+    .sub_reg = 161
+    .subs_reg = 162
+    .add_ext = 163
+    .adds_ext = 164
+    .sub_ext = 165
+    .subs_ext = 166
+    .adc = 167
+    .adcs = 168
+    .sbc = 169
+    .sbcs = 170
+    .ccmn_reg = 171
+    .ccmp_reg = 172
+    .ccmn_imm = 173
+    .ccmp_imm = 174
+    .csel = 175
+    .csinc = 176
+    .csinv = 177
+    .csneg = 178
+    .rbit = 179
+    .rev16 = 180
+    .rev32 = 181
+    .rev = 182
+    .clz = 183
+    .cls = 184
+    .udiv = 185
+    .sdiv = 186
+    .lslv = 187
+    .lsrv = 188
+    .asrv = 189
+    .rorv = 190
+    .crc32b = 191
+    .crc32h = 192
+    .crc32w = 193
+    .crc32x = 194
+    .crc32cb = 195
+    .crc32ch = 196
+    .crc32cw = 197
+    .crc32cx = 198
+    .madd = 199
+    .msub = 200
+    .smaddl = 201
+    .smsubl = 202
+    .smulh = 203
+    .umaddl = 204
+    .umsubl = 205
+    .umulh = 206
+
+    ;; Scalar Floating-Point (207..255)
+    .fmov_reg = 207
+    .fmov_gp_to_fp = 208
+    .fmov_fp_to_gp = 209
+    .fmov_imm = 210
+    .fabs = 211
+    .fneg = 212
+    .fsqrt = 213
+    .fcvt = 214
+    .frintn = 215
+    .frintp = 216
+    .frintm = 217
+    .frintz = 218
+    .frinta = 219
+    .frintx = 220
+    .frinti = 221
+    .fadd = 222
+    .fsub = 223
+    .fmul = 224
+    .fdiv = 225
+    .fmax = 226
+    .fmin = 227
+    .fmaxnm = 228
+    .fminnm = 229
+    .fmadd = 230
+    .fmsub = 231
+    .fnmadd = 232
+    .fnmsub = 233
+    .fcmp = 234
+    .fcmpe = 235
+    .fcmp_zero = 236
+    .fcmpe_zero = 237
+    .fccmp = 238
+    .fccmpe = 239
+    .fcsel = 240
+    .scvtf = 241
+    .ucvtf = 242
+    .fcvtzs = 243
+    .fcvtzu = 244
+    .fcvtas = 245
+    .fcvtau = 246
+    .fcvtms = 247
+    .fcvtmu = 248
+    .fcvtps = 249
+    .fcvtpu = 250
+    .fcvtns = 251
+    .fcvtnu = 252
+
+    ;; AdvSIMD / NEON Vector (253..305)
+    .dup_gen = 253
+    .umov = 254
+    .smov = 255
+    .ins_gen = 256
+    .add_vec = 257
+    .sub_vec = 258
+    .mul_vec = 259
+    .mla_vec = 260
+    .mls_vec = 261
+    .and_vec = 262
+    .orr_vec = 263
+    .eor_vec = 264
+    .bic_vec = 265
+    .bsl_vec = 266
+    .bit_vec = 267
+    .bif_vec = 268
+    .not_vec = 269
+    .neg_vec = 270
+    .abs_vec = 271
+    .cmeq_vec = 272
+    .cmgt_vec = 273
+    .cmge_vec = 274
+    .cmhi_vec = 275
+    .cmhs_vec = 276
+    .cmtst_vec = 277
+    .fadd_vec = 278
+    .fsub_vec = 279
+    .fmul_vec = 280
+    .fdiv_vec = 281
+    .fmla_vec = 282
+    .fmls_vec = 283
+    .fsqrt_vec = 284
+    .fabs_vec = 285
+    .fneg_vec = 286
+    .fmin_vec = 287
+    .fmax_vec = 288
+    .fcmeq_vec = 289
+    .fcmgt_vec = 290
+    .fcmge_vec = 291
+    .scvtf_vec = 292
+    .ucvtf_vec = 293
+    .fcvtzs_vec = 294
+    .fcvtzu_vec = 295
+    .cnt_vec = 296
+    .addv_vec = 297
+    .smaxv_vec = 298
+    .sminv_vec = 299
+    .umaxv_vec = 300
+    .uminv_vec = 301
+    .zip1_vec = 302
+    .zip2_vec = 303
+    .uzp1_vec = 304
+    .uzp2_vec = 305
+    .trn1_vec = 306
+    .trn2_vec = 307
+    .ext_vec = 308
+    .tbl_vec = 309
+}
+
+public op_count : USize = 310
+
+;;; Converts a raw `U16` discriminant (`0..309`) into `Op`.
+public opFromRaw = fun raw: U16 -> opt Op.
+    if USize raw < op_count.
+        /unsafe/eraseAction (/refl/bitCast Op raw)
+    else
+        null
+
+;;; Returns the raw `U16` discriminant of `op`.
+public opToRaw = fun op: Op -> U16.
+    U16 op
+
+;;; Structured AArch64 (A64) instruction value.
+public Instruction = newtype struct {
+    ;;; Canonical A64 opcode.
+    .op: Op = .nop
+    ;;; Primary destination or transfer register (`Rd` / `Rt`).
+    .rd: reg/Reg = .x0
+    ;;; First source or base address register (`Rn`).
+    .rn: reg/Reg = .x0
+    ;;; Second source, transfer pair, status, or index register (`Rm` / `Rt2` / `Rs`).
+    .rm: reg/Reg = .x0
+    ;;; Third source or exclusive status register (`Ra` / `Rs` for `STXR`/`STXP`).
+    .ra: reg/Reg = .x0
+    ;;; Primary signed/unsigned immediate, byte offset, or logical bitmask value.
+    .imm: I64 = 0
+    ;;; Secondary immediate (bitfield `imms`, shift amount, `hw`, `sysreg`, `nzcv`, lane index).
+    .imm2: U16 = 0
+    ;;; Condition code (for `B.cond`, `CSEL`/`CSINC`/`CSINV`/`CSNEG`, `CCMP`/`CCMN`, `FCSEL`, `FCCMP`).
+    .cond: Cond = .al
+    ;;; Shift kind (for shifted-register ops).
+    .shift: ShiftKind = .lsl
+    ;;; Extend kind (for extended-register and register-offset memory ops).
+    .extend: ExtendKind = .uxtx
+    ;;; Memory addressing mode.
+    .addr_mode: AddrMode = .uoff
+    ;;; Vector arrangement (for AdvSIMD / NEON ops).
+    .arr: reg/Arrangement = .none
+    ;;; Auxiliary encoding flags (bit 0 = reg-offset scaled `S`, bits 0..1 = BTI target).
+    .flags: U8 = 0
+} with
+    /ops/Eq.derive Self
+
+    ;;; Builds `nop`.
+    public nop = fun () -> Self.
+        Self{ .op = .nop }
+
+    ;;; Builds `ret` (default `x30`).
+    public ret = fun rn: reg/Reg -> Self.
+        Self{ .op = .ret, .rn = rn }
+
+    ;;; Builds `mov rd, rm` (register move via `orr rd, xzr/wzr, rm`, or `add rd, rn, #0` when SP is used).
+    public movReg = fun rd: reg/Reg, rm: reg/Reg -> Self.
+        if reg/regIsSp rd or reg/regIsSp rm.
+            Self{ .op = .add_imm, .rd = rd, .rn = rm, .imm = 0 }
+        else
+            zr : reg/Reg = if reg/regIsGp64 rd. .xzr else .wzr
+            Self{ .op = .orr_reg, .rd = rd, .rn = zr, .rm = rm }
+
+    ;;; Builds `cmp rn, #imm` (`subs xzr/wzr, rn, #imm`).
+    public cmpImm = fun rn: reg/Reg, imm: I64 -> Self.
+        zr : reg/Reg = if reg/regIsGp64 rn. .xzr else .wzr
+        Self{ .op = .subs_imm, .rd = zr, .rn = rn, .imm = imm }
+
+    ;;; Builds `cmp rn, rm` (`subs xzr/wzr, rn, rm`).
+    public cmpReg = fun rn: reg/Reg, rm: reg/Reg -> Self.
+        zr : reg/Reg = if reg/regIsGp64 rn. .xzr else .wzr
+        Self{ .op = .subs_reg, .rd = zr, .rn = rn, .rm = rm }
+
+    ;;; Builds `mul rd, rn, rm` (`madd rd, rn, rm, xzr/wzr`).
+    public mul = fun rd: reg/Reg, rn: reg/Reg, rm: reg/Reg -> Self.
+        zr : reg/Reg = if reg/regIsGp64 rd. .xzr else .wzr
+        Self{ .op = .madd, .rd = rd, .rn = rn, .rm = rm, .ra = zr }
+
+    ;;; Builds `cset rd, cond` (`csinc rd, xzr/wzr, xzr/wzr, invert(cond)`).
+    public cset = fun rd: reg/Reg, cond: Cond -> Self.
+        zr : reg/Reg = if reg/regIsGp64 rd. .xzr else .wzr
+        Self{ .op = .csinc, .rd = rd, .rn = zr, .rm = zr, .cond = condInvert cond }
+
+    ;;; Builds `lsl rd, rn, #shift` via canonical `ubfm`.
+    public lslImm = fun rd: reg/Reg, rn: reg/Reg, shift: U8 -> Self.
+        w : U8 = if reg/regIsGp64 rd. 64 else 32
+        s = shift % w
+        immr : U16 = U16 ((w - s) % w)
+        imms : U16 = U16 (w - 1 - s)
+        Self{ .op = .ubfm, .rd = rd, .rn = rn, .imm = I64 immr, .imm2 = imms }
+
+    ;;; Builds `lsr rd, rn, #shift` via canonical `ubfm`.
+    public lsrImm = fun rd: reg/Reg, rn: reg/Reg, shift: U8 -> Self.
+        w : U8 = if reg/regIsGp64 rd. 64 else 32
+        Self{ .op = .ubfm, .rd = rd, .rn = rn, .imm = I64 (shift % w), .imm2 = U16 (w - 1) }
+
+    ;;; Builds `asr rd, rn, #shift` via canonical `sbfm`.
+    public asrImm = fun rd: reg/Reg, rn: reg/Reg, shift: U8 -> Self.
+        w : U8 = if reg/regIsGp64 rd. 64 else 32
+        Self{ .op = .sbfm, .rd = rd, .rn = rn, .imm = I64 (shift % w), .imm2 = U16 (w - 1) }
+
+;;; Item yielded by `Disassembler.next`.
+public DecodedItem = struct {
+    .offset: USize = 0
+    .pc: U64 = 0
+    .word: U32 = 0
+    .inst: Instruction = Instruction{}
+}
+
+;;; Error produced by `aarch64` decoding.
+public DecodeError = enum [/attr/backing U8] {
+    .truncated = 1
+    .unknown_opcode = 2
+    .invalid_bitmask = 3
+    .invalid_operand = 4
+}
+
+;;; Error produced by `aarch64` encoding.
+public EncodeError = enum [/attr/backing U8] {
+    .unsupported_op = 1
+    .invalid_register = 2
+    .immediate_out_of_range = 3
+    .misaligned_offset = 4
+    .invalid_bitmask = 5
+    .invalid_mode = 6
+    .buffer_too_small = 7
+}
+
+;;; Options controlling ARM UAL text disassembly formatting.
+public FormatOptions = struct {
+    ;;; Optional instruction PC (renders PC-relative branch/adr/literal targets as hex addresses).
+    .pc: opt U64 = null
+    ;;; Emit canonical ARM UAL aliases (`mov`, `cmp`, `mul`, `cset`, `lsl`, `stadd`, etc.) when true.
+    .use_aliases: Bool = true
+    ;;; Emit uppercase hex digits when true.
+    .uppercase_hex: Bool = false
+}

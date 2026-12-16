@@ -1,0 +1,307 @@
+;;; Unit tests, golden vectors, and round-trip property tests for `~/x86_64`.
+
+x86 = ~/x86_64/mod
+
+private regOp = fun r: x86/Register -> x86/Operand.
+    x86/Operand{ .reg = r }
+
+private immOp = fun v: I64 -> x86/Operand.
+    x86/Operand{ .imm = v }
+
+private relOp = fun r: I32 -> x86/Operand.
+    x86/Operand{ .rel = r }
+
+private memOp = fun m: x86/Mem -> x86/Operand.
+    x86/Operand{ .mem = m }
+
+private expectRoundTrip = fun ix: x86/Instruction, expected_bytes: ptr $R slice U8 -> ()
+    with [/mem/Read R, /ctrl/Err].
+        enc_res = x86/encode ix
+        match enc_res.
+            .error _ => /ctrl/fail 'X86Encode "encode failed unexpectedly"
+            .okay eb => do
+                e = local eb
+                sl = e.slice ()
+                /testing/expectEqual expected_bytes.len sl.len
+                /testing/expect. /mem/eql sl expected_bytes
+                match x86/decode sl.
+                    .error _ => /ctrl/fail 'X86Decode "decode failed on freshly encoded bytes"
+                    .okay dr => do
+                        /testing/expectEqual eb.len dr.len
+                        /testing/expect. dr.inst == ix
+
+private expectFormat = fun ix: x86/Instruction, expected: ptr $R slice U8 -> ()
+    with [/mem/Read R, /ctrl/Err].
+        buf = local [U8 0] ** 128
+        n = x86/formatToSlice buf[0 ..< 128] ix x86/FormatOptions{}
+        /testing/expect. /str/eql buf[0 ..< n] expected
+
+private expectFormatAtt = fun ix: x86/Instruction, expected: ptr $R slice U8 -> ()
+    with [/mem/Read R, /ctrl/Err].
+        buf = local [U8 0] ** 128
+        n = x86/formatToSlice buf[0 ..< 128] ix x86/FormatOptions{ .syntax = .att }
+        /testing/expect. /str/eql buf[0 ..< n] expected
+
+test x86_64_mov_and_rex_encoding = fun () -> () with [/ctrl/Err].
+    ;; mov rbx, rax -> 48 89 c3
+    b1 = local [U8 0x48, 0x89, 0xC3]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .rbx) (regOp .rax)) b1[0 ..< 3]
+    expectFormat (x86/Instruction.binary .mov (regOp .rbx) (regOp .rax)) "mov rbx, rax"
+    expectFormatAtt (x86/Instruction.binary .mov (regOp .rbx) (regOp .rax)) "mov %rax, %rbx"
+
+    ;; mov dil, 0x10 -> 40 b7 10 (example from zig-dis-x86_64)
+    b2 = local [U8 0x40, 0xB7, 0x10]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .dil) (immOp 0x10)) b2[0 ..< 3]
+    expectFormat (x86/Instruction.binary .mov (regOp .dil) (immOp 0x10)) "mov dil, 0x10"
+
+    ;; movabs rax, 0x8877665544332211
+    b3 = local [U8 0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+    v64 = /instr/castWrap I64 (U64 0x8877665544332211)
+    expectRoundTrip (x86/Instruction.binary .movabs (regOp .rax) (immOp v64)) b3[0 ..< 10]
+
+    ;; mov r15, qword ptr [rbp - 0x8] -> 4c 8b 7d f8
+    m_rbp = x86/Mem.baseDisp .qword .rbp -8
+    b4 = local [U8 0x4C, 0x8B, 0x7D, 0xF8]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .r15) (memOp m_rbp)) b4[0 ..< 4]
+    expectFormat (x86/Instruction.binary .mov (regOp .r15) (memOp m_rbp)) "mov r15, qword ptr [rbp - 0x8]"
+
+test x86_64_modrm_sib_and_rip_corner_cases = fun () -> () with [/ctrl/Err].
+    ;; [rsp] requires SIB (24) -> 48 8b 04 24
+    m_rsp = x86/Mem.baseDisp .qword .rsp 0
+    b_rsp = local [U8 0x48, 0x8B, 0x04, 0x24]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .rax) (memOp m_rsp)) b_rsp[0 ..< 4]
+
+    ;; [r12 + 0x10] requires REX.B + SIB -> 49 8b 44 24 10
+    m_r12 = x86/Mem.baseDisp .qword .r12 16
+    b_r12 = local [U8 0x49, 0x8B, 0x44, 0x24, 0x10]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .rax) (memOp m_r12)) b_r12[0 ..< 5]
+
+    ;; [rbp] zero disp requires mod=01 + disp8=0 -> 48 8b 45 00
+    m_rbp0 = x86/Mem.baseDisp .qword .rbp 0
+    b_rbp0 = local [U8 0x48, 0x8B, 0x45, 0x00]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .rax) (memOp m_rbp0)) b_rbp0[0 ..< 4]
+
+    ;; [r13] zero disp requires REX.B + mod=01 + disp8=0 -> 49 8b 45 00
+    m_r13 = x86/Mem.baseDisp .qword .r13 0
+    b_r13 = local [U8 0x49, 0x8B, 0x45, 0x00]
+    expectRoundTrip (x86/Instruction.binary .mov (regOp .rax) (memOp m_r13)) b_r13[0 ..< 4]
+
+    ;; lea rax, [rip + 0x1234] -> 48 8d 05 34 12 00 00
+    m_rip = x86/Mem.ripRel .none 0x1234
+    b_rip = local [U8 0x48, 0x8D, 0x05, 0x34, 0x12, 0x00, 0x00]
+    expectRoundTrip (x86/Instruction.binary .lea (regOp .rax) (memOp m_rip)) b_rip[0 ..< 7]
+    expectFormat (x86/Instruction.binary .lea (regOp .rax) (memOp m_rip)) "lea rax, [rip + 0x1234]"
+
+    ;; lea rdx, [rdi + r14*8 + 0x200] -> 4a 8d 94 f7 00 02 00 00
+    m_sib = x86/Mem.sib .none .rdi .r14 8 0x200
+    b_sib = local [U8 0x4A, 0x8D, 0x94, 0xF7, 0x00, 0x02, 0x00, 0x00]
+    expectRoundTrip (x86/Instruction.binary .lea (regOp .rdx) (memOp m_sib)) b_sib[0 ..< 8]
+    expectFormat (x86/Instruction.binary .lea (regOp .rdx) (memOp m_sib)) "lea rdx, [rdi + r14*8 + 0x200]"
+
+    ;; High-8 register mixed with REX-requiring register must fail with `.high8_with_rex`
+    bad = x86/Instruction.binary .mov (regOp .ah) (regOp .r8b)
+    match x86/encode bad.
+        .error e => /testing/expect. e == .high8_with_rex
+        .okay _ => /ctrl/fail 'X86High8 "expected high8_with_rex error"
+
+test x86_64_specials_atomics_sse_bmi = fun () -> () with [/ctrl/Err].
+    ;; endbr64 -> f3 0f 1e fa
+    b_cet = local [U8 0xF3, 0x0F, 0x1E, 0xFA]
+    expectRoundTrip (x86/Instruction.zero .endbr64) b_cet[0 ..< 4]
+
+    ;; pause -> f3 90; nop -> 90; xchg r8d, eax -> 41 90
+    b_pause = local [U8 0xF3, 0x90]
+    expectRoundTrip (x86/Instruction.zero .pause) b_pause[0 ..< 2]
+    b_nop = local [U8 0x90]
+    expectRoundTrip (x86/Instruction.zero .nop) b_nop[0 ..< 1]
+    b_xchg = local [U8 0x41, 0x90]
+    expectRoundTrip (x86/Instruction.binary .xchg (regOp .r8d) (regOp .eax)) b_xchg[0 ..< 2]
+
+    ;; lock cmpxchg dword ptr [rdi], esi -> f0 0f b1 37
+    m_rdi = x86/Mem.baseDisp .dword .rdi 0
+    ix_cas = (x86/Instruction.binary .cmpxchg (memOp m_rdi) (regOp .esi)).withPrefix x86/bits/PFX_LOCK
+    b_cas = local [U8 0xF0, 0x0F, 0xB1, 0x37]
+    expectRoundTrip ix_cas b_cas[0 ..< 4]
+    expectFormat ix_cas "lock cmpxchg dword ptr [rdi], esi"
+
+    ;; addsd xmm0, xmm1 -> f2 0f 58 c1
+    b_addsd = local [U8 0xF2, 0x0F, 0x58, 0xC1]
+    expectRoundTrip (x86/Instruction.binary .addsd (regOp .xmm0) (regOp .xmm1)) b_addsd[0 ..< 4]
+
+    ;; shlx rax, rbx, rcx -> c4 e2 f1 f7 c3
+    b_shlx = local [U8 0xC4, 0xE2, 0xF1, 0xF7, 0xC3]
+    expectRoundTrip (x86/Instruction.ternary .shlx (regOp .rax) (regOp .rbx) (regOp .rcx)) b_shlx[0 ..< 5]
+
+    ;; popcnt r10, r11 -> f3 4d 0f b8 d3
+    b_pop = local [U8 0xF3, 0x4D, 0x0F, 0xB8, 0xD3]
+    expectRoundTrip (x86/Instruction.binary .popcnt (regOp .r10) (regOp .r11)) b_pop[0 ..< 5]
+
+    ;; syscall -> 0f 05; ud2 -> 0f 0b; int3 -> cc
+    b_sys = local [U8 0x0F, 0x05]
+    expectRoundTrip (x86/Instruction.zero .syscall) b_sys[0 ..< 2]
+    b_ud2 = local [U8 0x0F, 0x0B]
+    expectRoundTrip (x86/Instruction.zero .ud2) b_ud2[0 ..< 2]
+    b_int3 = local [U8 0xCC]
+    expectRoundTrip (x86/Instruction.zero .int3) b_int3[0 ..< 1]
+
+test x86_64_disassembler_stream = fun () -> () with [/ctrl/Err].
+    ;; push rbp; mov rbp, rsp; add edi, esi; mov eax, edi; pop rbp; ret
+    code = local [U8 0x55, 0x48, 0x89, 0xE5, 0x01, 0xF7, 0x89, 0xF8, 0x5D, 0xC3]
+    dis = local x86/disassembler code[0 ..< 10] 0x401000
+    count = local USize 0
+    while dis.next () is val res.
+        match res.
+            .error _ => /ctrl/fail 'X86Stream "stream decode failed"
+            .okay item => do
+                match x86/encode item.inst.
+                    .error _ => /ctrl/fail 'X86Stream "stream re-encode failed"
+                    .okay eb => do
+                        e = local eb
+                        /testing/expect. /mem/eql (e.slice ()) code[item.offset ..< item.offset + USize item.len]
+                count <- count + 1
+    /testing/expectEqual (USize 6) count
+    /testing/expectEqual (USize 0) (dis.remaining ())
+
+private synthOp = fun spec: x86/table/OpSpec, op_w: U16, seed: U32 -> x86/Operand.
+    r_id = /instr/castWrap U8 (seed % 16)
+    r_alt = /instr/castWrap U8 ((seed + 5) % 16)
+    base_r = x86/reg/gpRegFromId 64 (r_alt) true orelse .rax
+    m_size = match spec.
+        .rm8 | .r32_m8 => x86/MemSize .byte
+        .rm16 | .m16 | .xmm_m16 | .r32_m16 => x86/MemSize .word
+        .rm32 | .m32 | .xmm_m32 => x86/MemSize .dword
+        .rm64 | .m64 | .xmm_m64 => x86/MemSize .qword
+        .m128 | .xmm_m128 => x86/MemSize .xmmword
+        .m_only => x86/MemSize .none
+        _ => x86/inst/memSizeFromBits op_w
+    use_mem = seed band 1 == 1
+    m = x86/Mem.baseDisp m_size base_r (if seed band 2 != 0. -16 else 32)
+
+    match spec.
+        .none => x86/Operand .none
+        .r8 => regOp (x86/reg/gpRegFromId 8 r_id true orelse .al)
+        .r16 => regOp (x86/reg/gpRegFromId 16 r_id true orelse .ax)
+        .r32 => regOp (x86/reg/gpRegFromId 32 r_id true orelse .eax)
+        .r64 => regOp (x86/reg/gpRegFromId 64 r_id true orelse .rax)
+        .r_v | .r_32_64 | .r_def64 => regOp (x86/reg/gpRegFromId op_w r_id true orelse .rax)
+        .rm8 => if use_mem. memOp m else regOp (x86/reg/gpRegFromId 8 r_id true orelse .al)
+        .rm16 => if use_mem. memOp m else regOp (x86/reg/gpRegFromId 16 r_id true orelse .ax)
+        .rm32 => if use_mem. memOp m else regOp (x86/reg/gpRegFromId 32 r_id true orelse .eax)
+        .rm64 => if use_mem. memOp m else regOp (x86/reg/gpRegFromId 64 r_id true orelse .rax)
+        .rm_v | .rm_32_64 | .rm_def64 => if use_mem. memOp m else regOp (x86/reg/gpRegFromId op_w r_id true orelse .rax)
+        .m_only | .m16 | .m32 | .m64 | .m128 | .m_v => memOp m
+        .r32_m8 | .r32_m16 => if use_mem. memOp m else regOp (x86/reg/gpRegFromId 32 r_id true orelse .eax)
+        .xmm | .xmm_reg => regOp (x86/reg/xmmRegFromId r_id orelse .xmm0)
+        .xmm_m16 | .xmm_m32 | .xmm_m64 | .xmm_m128 => if use_mem. memOp m else regOp (x86/reg/xmmRegFromId r_id orelse .xmm0)
+        .imm8 => immOp 0x5A
+        .imm8s => immOp -12
+        .imm16 => immOp 0x1234
+        .imm32 => immOp 0x12345678
+        .imm32s => immOp -0x12345
+        .imm_v => if op_w == 16. immOp 0x1234 else immOp 0x123456
+        .imm64 => immOp 0x11223344556677
+        .rel8 => relOp -24
+        .rel32 => relOp 0x102030
+        .fix_al => regOp .al
+        .fix_ax_v => regOp (x86/reg/gpRegFromId op_w 0 false orelse .rax)
+        .fix_cl => regOp .cl
+        .fix_imm1 => immOp 1
+
+test x86_64_exhaustive_table_roundtrip = fun () -> () with [/ctrl/Err].
+    ;; Synthesize valid instructions for EVERY encoding descriptor in `table.encodings`
+    ;; and assert encode -> decode -> re-encode canonical identity and formatting.
+    n = x86/table/encodingCount ()
+    checked = local USize 0
+    i = local USize 0
+    while i < n.
+        d = x86/table/encodingAt i
+        when d.flags band x86/table/F_DECODE_ONLY == 0.
+            w_count : USize = match d.size.
+                .scalable => 3
+                .scale_32_64 | .def64 => 2
+                _ => 1
+            wi = local USize 0
+            while wi < w_count.
+                op_w : U16 = match d.size.
+                    .scalable => if wi == 0. 16 else if wi == 1. 32 else 64
+                    .scale_32_64 => if wi == 0. 32 else 64
+                    .def64 => if wi == 0. 16 else 64
+                    .w16 => 16
+                    .w0 => 32
+                    .w1 | .def64_only => 64
+                    .fixed => 0
+                ;; Test both register and memory variants (seed parity 0 and 1).
+                si = local U32 0
+                while si < 2.
+                    seed = /instr/castWrap U32 (i * 7 + wi * 3) + si
+                    ;; Avoid id 0 for `.xchg_o` (which is `nop`).
+                    s0 = if d.op_en == .xchg_o and seed % 16 == 0. seed + 2 else seed
+                    ix = local x86/Instruction{
+                        .tag = d.tag
+                        .op_count = x86/table/descOpCount d
+                    }
+                    when ix.op_count >= 1. ix.ops[0] <- synthOp d.op0 op_w s0
+                    when ix.op_count >= 2. ix.ops[1] <- synthOp d.op1 op_w (s0 + 1)
+                    when ix.op_count >= 3. ix.ops[2] <- synthOp d.op2 op_w (s0 + 2)
+
+                    match x86/encode ix.
+                        .error _ => /ctrl/fail 'X86TableEncode "table descriptor failed to encode"
+                        .okay eb => do
+                            e1 = local eb
+                            match x86/decode (e1.slice ()).
+                                .error _ => /ctrl/fail 'X86TableDecode "table descriptor failed to decode"
+                                .okay dr => do
+                                    /testing/expectEqual e1.len dr.len
+                                    /testing/expect. dr.inst.tag == ix.tag
+                                    ;; Re-encoding the decoded instruction must yield identical bytes.
+                                    match x86/encode dr.inst.
+                                        .error _ => /ctrl/fail 'X86ReEncode "decoded instruction failed to re-encode"
+                                        .okay eb2 => do
+                                            e2 = local eb2
+                                            /testing/expect. /mem/eql (e1.slice ()) (e2.slice ())
+                                    ;; Formatting must produce non-empty text without trapping.
+                                    tbuf = local [U8 0] ** 128
+                                    tn = x86/formatToSlice tbuf[0 ..< 128] dr.inst x86/FormatOptions{}
+                                    /testing/expect. tn > 0
+                    checked <- checked + 1
+                    si <- si + 1
+                wi <- wi + 1
+        i <- i + 1
+    /testing/expect. checked > 800
+
+test x86_64_prng_fuzz_decode_roundtrip = fun () -> () with [/ctrl/Err].
+    ;; Deterministic xorshift64 fuzz sweep over 5,000 random byte sequences:
+    ;; verify total safety and decode -> format -> re-encode -> decode stability.
+    st = local U64 0x9E3779B97F4A7C15
+    buf = local [U8 0] ** 16
+    decoded_ok = local USize 0
+    iter = local USize 0
+    while iter < 5000.
+        k = local USize 0
+        while k < 16.
+            x = local st
+            x <- x bxor (x bshl 13)
+            x <- x bxor (x bshr 7)
+            x <- x bxor (x bshl 17)
+            st <- x
+            buf[k] <- /instr/castWrap U8 x
+            k <- k + 1
+        len = 1 + (USize (buf[15] band 15))
+        match x86/decode buf[0 ..< len].
+            .error _ => ()
+            .okay dr => do
+                /testing/expect. dr.len >= 1 and dr.len <= 15 and USize dr.len <= len
+                tbuf = local [U8 0] ** 128
+                tn = x86/formatToSlice tbuf[0 ..< 128] dr.inst x86/FormatOptions{}
+                /testing/expect. tn > 0
+                ;; Re-encode and decode again (semantic fixpoint, skipping decode-only legacy aliases).
+                match x86/encode dr.inst.
+                    .error _ => ()
+                    .okay eb => do
+                        e = local eb
+                        match x86/decode (e.slice ()).
+                            .error _ => /ctrl/fail 'X86Fuzz "re-encoded fuzz instruction failed to decode"
+                            .okay dr2 => /testing/expect. dr2.inst == dr.inst
+                decoded_ok <- decoded_ok + 1
+        iter <- iter + 1
+    /testing/expect. decoded_ok > 100

@@ -1,0 +1,220 @@
+;;; Unit tests, ARMv8-A golden vectors, bitmask/FP8 exhaustive tests, and round-trip property tests for `~/aarch64`.
+
+a64 = ~/aarch64/mod
+
+private expectWord = fun ix: a64/Instruction, want: U32 -> () with [/ctrl/Err].
+    match a64/encode ix.
+        .error _ => /ctrl/fail 'A64Encode "encode failed unexpectedly"
+        .okay w => do
+            /testing/expectEqual want w
+            match a64/decode w.
+                .error _ => /ctrl/fail 'A64Decode "decode failed on freshly encoded word"
+                .okay dec_ix => /testing/expect. dec_ix == ix
+
+private expectFmt = fun ix: a64/Instruction, want: ptr $R slice U8 -> ()
+    with [/mem/Read R, /ctrl/Err].
+        buf = local [U8 0] ** 128
+        n = a64/formatToSlice buf[0 ..< 128] ix a64/FormatOptions{}
+        /testing/expect. /str/eql buf[0 ..< n] want
+
+test aarch64_bitmask_imm_exhaustive = fun () -> () with [/ctrl/Err].
+    ;; Exhaustively test every valid 13-bit `(N, immr, imms)` tuple for both 64-bit and 32-bit
+    ;; logical immediates: `decode -> encode -> decode` must reproduce the exact bitmask value.
+    valid_64 = local USize 0
+    valid_32 = local USize 0
+    canon_64 = local USize 0
+    canon_32 = local USize 0
+    n = local U8 0
+    while n < 2.
+        immr = local U8 0
+        while immr < 64.
+            imms = local U8 0
+            while imms < 64.
+                when a64/bits/decodeBitmaskImm n immr imms true is val v64.
+                    bm = a64/bits/encodeBitmaskImm v64 true orelse /ctrl/fail 'Bitmask "failed to re-encode 64-bit bitmask"
+                    v64_2 = a64/bits/decodeBitmaskImm bm.n bm.immr bm.imms true orelse /ctrl/fail 'Bitmask "failed to re-decode 64-bit bitmask"
+                    /testing/expectEqual v64 v64_2
+                    when bm.n == n and bm.immr == immr and bm.imms == imms.
+                        canon_64 <- canon_64 + 1
+                    valid_64 <- valid_64 + 1
+                when a64/bits/decodeBitmaskImm n immr imms false is val v32.
+                    bm32 = a64/bits/encodeBitmaskImm v32 false orelse /ctrl/fail 'Bitmask "failed to re-encode 32-bit bitmask"
+                    v32_2 = a64/bits/decodeBitmaskImm bm32.n bm32.immr bm32.imms false orelse /ctrl/fail 'Bitmask "failed to re-decode 32-bit bitmask"
+                    /testing/expectEqual v32 v32_2
+                    when bm32.n == n and bm32.immr == immr and bm32.imms == imms.
+                        canon_32 <- canon_32 + 1
+                    valid_32 <- valid_32 + 1
+                imms <- imms + 1
+            immr <- immr + 1
+        n <- n + 1
+    ;; ARMv8-A exact unique canonical counts: 5,334 (64-bit) and 1,302 (32-bit);
+    ;; raw valid DecodeBitMasks tuples: 7,680 (64-bit) and 3,648 (32-bit).
+    /testing/expectEqual (USize 5334) canon_64
+    /testing/expectEqual (USize 1302) canon_32
+    /testing/expectEqual (USize 7680) valid_64
+    /testing/expectEqual (USize 3648) valid_32
+    /testing/expect. a64/bits/encodeBitmaskImm 0 true == null
+    /testing/expect. a64/bits/encodeBitmaskImm 0xFFFFFFFFFFFFFFFF true == null
+    /testing/expect. a64/bits/encodeBitmaskImm 0xFFFFFFFF false == null
+
+test aarch64_fp_imm8_exhaustive = fun () -> () with [/ctrl/Err].
+    ;; Every single 8-bit ARMv8 FP immediate (all 256 values) must round-trip losslessly.
+    i = local U16 0
+    while i < 256.
+        b = /instr/castWrap U8 i
+        fv = a64/bits/decodeFpImm8 b
+        enc = a64/bits/encodeFpImm8 fv orelse /ctrl/fail 'FpImm8 "failed to re-encode fp imm8"
+        /testing/expectEqual b enc
+        i <- i + 1
+
+test aarch64_golden_core_and_aliases = fun () -> () with [/ctrl/Err].
+    ;; nop -> 0xD503201F
+    expectWord (a64/Instruction.nop ()) 0xD503201F
+    expectFmt (a64/Instruction.nop ()) "nop"
+
+    ;; ret -> 0xD65F03C0
+    expectWord (a64/Instruction.ret .x30) 0xD65F03C0
+    expectFmt (a64/Instruction.ret .x30) "ret"
+
+    ;; add x0, x1, #0x2a -> 0x9100A820
+    ix_add = a64/Instruction{ .op = .add_imm, .rd = .x0, .rn = .x1, .imm = 42 }
+    expectWord ix_add 0x9100A820
+    expectFmt ix_add "add x0, x1, #0x2a"
+
+    ;; mov x29, sp -> 0x910003FD
+    ix_mov_sp = a64/Instruction.movReg .x29 .sp
+    expectWord ix_mov_sp 0x910003FD
+    expectFmt ix_mov_sp "mov x29, sp"
+
+    ;; mov x0, x1 -> orr x0, xzr, x1 -> 0xAA0103E0
+    ix_mov_r = a64/Instruction.movReg .x0 .x1
+    expectWord ix_mov_r 0xAA0103E0
+    expectFmt ix_mov_r "mov x0, x1"
+
+    ;; sub sp, sp, #0x20 -> 0xD10083FF
+    ix_sub_sp = a64/Instruction{ .op = .sub_imm, .rd = .sp, .rn = .sp, .imm = 32 }
+    expectWord ix_sub_sp 0xD10083FF
+    expectFmt ix_sub_sp "sub sp, sp, #0x20"
+
+    ;; stp x29, x30, [sp, #-16]! -> 0xA9BF7BFD
+    ix_stp = a64/Instruction{ .op = .stp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = -16, .addr_mode = .pre }
+    expectWord ix_stp 0xA9BF7BFD
+    expectFmt ix_stp "stp x29, x30, [sp, #-16]!"
+
+    ;; ldp x29, x30, [sp], #16 -> 0xA8C17BFD
+    ix_ldp = a64/Instruction{ .op = .ldp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = 16, .addr_mode = .post }
+    expectWord ix_ldp 0xA8C17BFD
+    expectFmt ix_ldp "ldp x29, x30, [sp], #16"
+
+    ;; cmp x0, #0xa -> subs xzr, x0, #0xa -> 0xF100281F
+    ix_cmp = a64/Instruction.cmpImm .x0 10
+    expectWord ix_cmp 0xF100281F
+    expectFmt ix_cmp "cmp x0, #0xa"
+
+    ;; mul x0, x1, x2 -> madd x0, x1, x2, xzr -> 0x9B027C20
+    ix_mul = a64/Instruction.mul .x0 .x1 .x2
+    expectWord ix_mul 0x9B027C20
+    expectFmt ix_mul "mul x0, x1, x2"
+
+    ;; cset w0, eq -> csinc w0, wzr, wzr, ne -> 0x1A9F17E0
+    ix_cset = a64/Instruction.cset .w0 .eq
+    expectWord ix_cset 0x1A9F17E0
+    expectFmt ix_cset "cset w0, eq"
+
+    ;; b.ne .+0x10 -> 0x54000081
+    ix_bne = a64/Instruction{ .op = .b_cond, .imm = 16, .cond = .ne }
+    expectWord ix_bne 0x54000081
+    expectFmt ix_bne "b.ne .+0x10"
+
+    ;; svc #0x0 -> 0xD4000001; brk #0x1 -> 0xD4200020; dmb ish -> 0xD5033BBF
+    expectWord a64/Instruction{ .op = .svc, .imm = 0 } 0xD4000001
+    expectWord a64/Instruction{ .op = .brk, .imm = 1 } 0xD4200020
+    expectWord a64/Instruction{ .op = .dmb, .imm = 11 } 0xD5033BBF
+    expectFmt a64/Instruction{ .op = .dmb, .imm = 11 } "dmb ish"
+
+    ;; mrs x0, tpidr_el0 -> 0xD53BD040
+    ix_mrs = a64/Instruction{ .op = .mrs, .rd = .x0, .imm2 = a64/reg/SYS_TPIDR_EL0 }
+    expectWord ix_mrs 0xD53BD040
+    expectFmt ix_mrs "mrs x0, tpidr_el0"
+
+    ;; ldaddal x1, x0, [x2] -> 0xF8E10040
+    ix_lse = a64/Instruction{ .op = .ldaddal, .rd = .x1, .rm = .x0, .rn = .x2 }
+    expectWord ix_lse 0xF8E10040
+    expectFmt ix_lse "ldaddal x1, x0, [x2]"
+
+    ;; staddl x1, [x2] (alias for ldaddl x1, xzr, [x2]) -> 0xF861005F
+    ix_staddl = a64/Instruction{ .op = .ldaddl, .rd = .x1, .rm = .xzr, .rn = .x2 }
+    expectWord ix_staddl 0xF861005F
+    expectFmt ix_staddl "staddl x1, [x2]"
+
+    ;; fadd d0, d1, d2 -> 0x1E622820
+    ix_fadd = a64/Instruction{ .op = .fadd, .rd = .d0, .rn = .d1, .rm = .d2 }
+    expectWord ix_fadd 0x1E622820
+    expectFmt ix_fadd "fadd d0, d1, d2"
+
+    ;; NEON fadd v0.4s, v1.4s, v2.4s -> 0x4E22D420
+    ix_vfadd = a64/Instruction{ .op = .fadd_vec, .rd = .v0, .rn = .v1, .rm = .v2, .arr = .s4 }
+    expectWord ix_vfadd 0x4E22D420
+    expectFmt ix_vfadd "fadd v0.4s, v1.4s, v2.4s"
+
+test aarch64_disassembler_stream = fun () -> () with [/ctrl/Err].
+    ;; Prologue + add + epilogue (4 instructions = 16 bytes LE)
+    buf = local [U8 0] ** 16
+    words = local [U32 0xA9BF7BFD, 0x910003FD, 0x8B010000, 0xD65F03C0]
+    i = local USize 0
+    while i < 4.
+        /bits/writeLeU32 buf[0 ..< 16] (i * 4) words[i]
+        i <- i + 1
+    dis = local a64/disassembler buf[0 ..< 16] 0x10000
+    cnt = local USize 0
+    while dis.next () is val res.
+        match res.
+            .error _ => /ctrl/fail 'A64Stream "stream decode failed"
+            .okay item => do
+                match a64/encode item.inst.
+                    .error _ => /ctrl/fail 'A64Stream "stream re-encode failed"
+                    .okay w => /testing/expectEqual words[cnt] w
+                cnt <- cnt + 1
+    /testing/expectEqual (USize 4) cnt
+    /testing/expectEqual (USize 0) (dis.remaining ())
+
+test aarch64_prng_fuzz_exact_word_roundtrip = fun () -> () with [/ctrl/Err].
+    ;; Fuzz 20,000 targeted & pseudo-random 32-bit words:
+    ;; every decoded instruction MUST format safely and re-encode to the EXACT same 32-bit word!
+    st = local U64 0xD1B54A32D192ED03
+    spec_n = a64/table/specCount ()
+    decoded_ok = local USize 0
+    iter = local USize 0
+    while iter < 20000.
+        x = local st
+        x <- x bxor (x bshl 13)
+        x <- x bxor (x bshr 7)
+        x <- x bxor (x bshl 17)
+        st <- x
+        raw_rand = /instr/castWrap U32 x
+        ;; Mix 50% pure random words with 50% spec-guided mutations so every A64 group is heavily exercised.
+        word : U32 = if iter band 1 == 0.
+            raw_rand
+        else
+            sp = a64/table/specAt (iter % spec_n)
+            sp.bits bor (raw_rand band bnot sp.mask)
+        match a64/decode word.
+            .error _ => ()
+            .okay ix => do
+                tbuf = local [U8 0] ** 128
+                tn = a64/formatToSlice tbuf[0 ..< 128] ix a64/FormatOptions{}
+                /testing/expect. tn > 0
+                match a64/encode ix.
+                    .error _ => /ctrl/fail 'A64Fuzz "decoded A64 instruction failed to re-encode"
+                    .okay w2 => do
+                        is_log_imm = ix.op == .and_imm or ix.op == .orr_imm or ix.op == .eor_imm or ix.op == .ands_imm
+                        if is_log_imm.
+                            ;; Redundant high `immr` bits canonicalize on re-encode; verify fixpoint.
+                            match a64/decode w2.
+                                .error _ => /ctrl/fail 'A64Fuzz "canonicalized logical_imm failed re-decode"
+                                .okay ix2 => /testing/expect. ix2 == ix
+                        else
+                            /testing/expectEqual word w2
+                decoded_ok <- decoded_ok + 1
+        iter <- iter + 1
+    /testing/expect. decoded_ok > 5000

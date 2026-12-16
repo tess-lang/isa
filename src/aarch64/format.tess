@@ -1,0 +1,790 @@
+;;; ARM UAL text disassembler for AArch64 instructions (with canonical alias support).
+
+reg = ~/aarch64/reg
+bits = ~/aarch64/bits
+inst = ~/aarch64/inst
+tbl = ~/aarch64/table
+
+private writeHexU64 = fun Tag: Symbol, v: U64, opts: inst/FormatOptions -> () with [/io/Out Tag].
+    /io/write Tag "0x"
+    buf = local [U8 0] ** 16
+    s = /str/formatHex buf[0 ..< 16] v catch unreachable
+    if opts.uppercase_hex.
+        i = local USize 0
+        while i < s.len.
+            b = s[i]
+            if b >= 'a' and b <= 'f'. /io/writeByte Tag (b - 32)
+            else /io/writeByte Tag b
+            i <- i + 1
+    else
+        /io/write Tag s
+
+private writeImmHex = fun Tag: Symbol, v: U64, opts: inst/FormatOptions -> () with [/io/Out Tag].
+    /io/writeByte Tag '#'
+    writeHexU64 Tag v opts
+
+private writeImmDec = fun Tag: Symbol, v: I64 -> () with [/io/Out Tag].
+    /io/writeByte Tag '#'
+    /io/writeInt Tag v
+
+private writePcRelTarget = fun Tag: Symbol, off: I64, opts: inst/FormatOptions -> () with [/io/Out Tag].
+    if opts.pc is val pc.
+        target = /instr/addWrap U64 pc (/instr/castWrap U64 off)
+        writeHexU64 Tag target opts
+    else
+        if off >= 0.
+            /io/write Tag ".+"
+            writeHexU64 Tag (/instr/castWrap U64 off) opts
+        else
+            /io/write Tag ".-"
+            mag = /instr/subWrap U64 0 (/instr/castWrap U64 off)
+            writeHexU64 Tag mag opts
+
+private writeReg = fun Tag: Symbol, r: reg/Reg -> () with [/io/Out Tag].
+    /io/write Tag (reg/regName r)
+
+private writeVecReg = fun Tag: Symbol, r: reg/Reg, arr: reg/Arrangement -> () with [/io/Out Tag].
+    /io/write Tag (reg/regName r)
+    /io/writeByte Tag '.'
+    /io/write Tag (reg/arrangementName arr)
+
+private elemSuffix = fun arr: reg/Arrangement -> ptr 'Constant slice U8.
+    match arr.
+        .b8 | .b16 => "b"
+        .h4 | .h8 => "h"
+        .s2 | .s4 => "s"
+        .d1 | .d2 => "d"
+        .none => ""
+
+private writeMemAddr = fun Tag: Symbol, ix: inst/Instruction, scale_shift: U8 -> () with [/io/Out Tag].
+    /io/writeByte Tag '['
+    writeReg Tag ix.rn
+    match ix.addr_mode.
+        .uoff | .unscaled | .signed_off => do
+            when ix.imm != 0.
+                /io/write Tag ", #"
+                /io/writeInt Tag ix.imm
+            /io/writeByte Tag ']'
+        .pre => do
+            /io/write Tag ", #"
+            /io/writeInt Tag ix.imm
+            /io/write Tag "]!"
+        .post => do
+            /io/write Tag "], #"
+            /io/writeInt Tag ix.imm
+        .reg_off => do
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            is_lsl = ix.extend == .uxtx
+            scaled = ix.flags band 1 != 0
+            if is_lsl.
+                when scaled and scale_shift > 0.
+                    /io/write Tag ", lsl #"
+                    /io/writeUInt Tag (U64 scale_shift)
+            else
+                /io/write Tag ", "
+                /io/write Tag (inst/extendName ix.extend)
+                when scaled and scale_shift > 0.
+                    /io/write Tag " #"
+                    /io/writeUInt Tag (U64 scale_shift)
+            /io/writeByte Tag ']'
+        .literal => /io/writeByte Tag ']'
+
+private accessScaleShift = fun ix: inst/Instruction -> U8.
+    match ix.op.
+        .strb | .ldrb | .ldrsb | .sturb | .ldurb | .ldursb => 0
+        .strh | .ldrh | .ldrsh | .sturh | .ldurh | .ldursh => 1
+        .ldrsw | .ldursw => 2
+        .str_fp | .ldr_fp | .stur_fp | .ldur_fp => do
+            wb = reg/regWidth ix.rd
+            if wb == 8. 0
+            else if wb == 16. 1
+            else if wb == 32. 2
+            else if wb == 64. 3
+            else 4
+        _ => if reg/regIsGp64 ix.rd. 3 else 2
+
+private lseStoreAliasName = fun op: inst/Op -> opt ptr 'Constant slice U8.
+    match op.
+        .ldadd => "stadd"
+        .ldaddl => "staddl"
+        .ldclr => "stclr"
+        .ldclrl => "stclrl"
+        .ldeor => "steor"
+        .ldeorl => "steorl"
+        .ldset => "stset"
+        .ldsetl => "stsetl"
+        .ldsmax => "stsmax"
+        .ldsmaxl => "stsmaxl"
+        .ldsmin => "stsmin"
+        .ldsminl => "stsminl"
+        .ldumax => "stumax"
+        .ldumaxl => "stumaxl"
+        .ldumin => "stumin"
+        .lduminl => "stuminl"
+        _ => null
+
+;;; Formats `ix` in standard ARM UAL syntax to `Out Tag`.
+public formatWith = fun Tag: Symbol, ix: inst/Instruction, opts: inst/FormatOptions -> () with [/io/Out Tag].
+    al = opts.use_aliases
+
+    ;; Canonical ARM UAL alias fast-paths.
+    when al.
+        ;; `mov rd, rn` (`add rd, rn, #0` with SP, or `orr rd, xzr/wzr, rm` without shift)
+        when
+            ix.op == .add_imm
+            ix.imm == 0
+            ix.imm2 == 0
+            reg/regIsSp ix.rd or reg/regIsSp ix.rn
+        .
+            /io/write Tag "mov "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            return
+        when ix.op == .orr_reg and reg/regIsZero ix.rn and ix.shift == .lsl and ix.imm2 == 0.
+            /io/write Tag "mov "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            return
+        when ix.op == .orn_reg and reg/regIsZero ix.rn.
+            /io/write Tag "mvn "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            when ix.imm2 != 0 or ix.shift != .lsl.
+                /io/write Tag ", "
+                /io/write Tag (inst/shiftName ix.shift)
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+            return
+        ;; `cmp` / `cmn` / `tst`
+        when (ix.op == .subs_imm or ix.op == .adds_imm) and reg/regIsZero ix.rd.
+            /io/write Tag (if ix.op == .subs_imm. "cmp " else "cmn ")
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+            when ix.imm2 == 12. /io/write Tag ", lsl #12"
+            return
+        when (ix.op == .subs_reg or ix.op == .adds_reg) and reg/regIsZero ix.rd.
+            /io/write Tag (if ix.op == .subs_reg. "cmp " else "cmn ")
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            when ix.imm2 != 0 or ix.shift != .lsl.
+                /io/write Tag ", "
+                /io/write Tag (inst/shiftName ix.shift)
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+            return
+        when (ix.op == .subs_ext or ix.op == .adds_ext) and reg/regIsZero ix.rd.
+            /io/write Tag (if ix.op == .subs_ext. "cmp " else "cmn ")
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            /io/write Tag (inst/extendName ix.extend)
+            when ix.imm2 != 0.
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+            return
+        when ix.op == .ands_imm and reg/regIsZero ix.rd.
+            /io/write Tag "tst "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+            return
+        when ix.op == .ands_reg and reg/regIsZero ix.rd.
+            /io/write Tag "tst "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            when ix.imm2 != 0 or ix.shift != .lsl.
+                /io/write Tag ", "
+                /io/write Tag (inst/shiftName ix.shift)
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+            return
+        ;; `neg` / `negs`
+        when (ix.op == .sub_reg or ix.op == .subs_reg) and reg/regIsZero ix.rn.
+            /io/write Tag (if ix.op == .sub_reg. "neg " else "negs ")
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            when ix.imm2 != 0 or ix.shift != .lsl.
+                /io/write Tag ", "
+                /io/write Tag (inst/shiftName ix.shift)
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+            return
+        ;; `mul` / `mneg` / `smull` / `umull`
+        when
+            ix.op == .madd or ix.op == .msub or ix.op == .smaddl or ix.op == .umaddl
+            reg/regIsZero ix.ra
+        .
+            mn : ptr 'Constant slice U8 = match ix.op.
+                .madd => "mul "
+                .msub => "mneg "
+                .smaddl => "smull "
+                _ => "umull "
+            /io/write Tag mn
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            return
+        ;; `cset` / `csetm`
+        when
+            ix.op == .csinc or ix.op == .csinv
+            reg/regIsZero ix.rn
+            reg/regIsZero ix.rm
+            U8 ix.cond < 14
+        .
+            /io/write Tag (if ix.op == .csinc. "cset " else "csetm ")
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            /io/write Tag (inst/condName (inst/condInvert ix.cond))
+            return
+        ;; `lsl` / `lsr` / `asr` immediate aliases of `ubfm` / `sbfm`
+        when ix.op == .ubfm.
+            w : I64 = if reg/regIsGp64 ix.rd. 64 else 32
+            if I64 ix.imm2 == w - 1.
+                /io/write Tag "lsr "
+                writeReg Tag ix.rd
+                /io/write Tag ", "
+                writeReg Tag ix.rn
+                /io/write Tag ", #"
+                /io/writeInt Tag ix.imm
+                return
+            else when I64 ix.imm2 + 1 == ix.imm and ix.imm > 0.
+                /io/write Tag "lsl "
+                writeReg Tag ix.rd
+                /io/write Tag ", "
+                writeReg Tag ix.rn
+                /io/write Tag ", #"
+                /io/writeInt Tag (w - ix.imm)
+                return
+        when ix.op == .sbfm.
+            w : I64 = if reg/regIsGp64 ix.rd. 64 else 32
+            when I64 ix.imm2 == w - 1.
+                /io/write Tag "asr "
+                writeReg Tag ix.rd
+                /io/write Tag ", "
+                writeReg Tag ix.rn
+                /io/write Tag ", #"
+                /io/writeInt Tag ix.imm
+                return
+        ;; `stadd*`/`stclr*`/`steor*`/`stset*` aliases when Rt is XZR/WZR
+        when reg/regIsZero ix.rm, lseStoreAliasName ix.op is val st_name.
+            /io/write Tag st_name
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", ["
+            writeReg Tag ix.rn
+            /io/writeByte Tag ']'
+            return
+        ;; `movz` / `movn` -> `mov` canonical ARM UAL immediate aliases
+        when ix.op == .movz and not (ix.imm == 0 and ix.imm2 != 0).
+            v = (/instr/castWrap U64 ix.imm) bshl ix.imm2
+            /io/write Tag "mov "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeImmHex Tag v opts
+            return
+        when ix.op == .movn and not (ix.imm == 0 and ix.imm2 != 0).
+            is_64 = reg/regIsGp64 ix.rd
+            shifted = (/instr/castWrap U64 ix.imm) bshl ix.imm2
+            inv = if is_64. bnot shifted else bnot shifted band 0xFFFFFFFF
+            unless not is_64 and inv <= 0xFFFF.
+                /io/write Tag "mov "
+                writeReg Tag ix.rd
+                /io/write Tag ", #"
+                if is_64.
+                    /io/writeInt Tag (/instr/castWrap I64 inv)
+                else
+                    /io/writeInt Tag (I64 (/instr/castWrap I32 inv))
+                return
+        ;; `orr rd, xzr/wzr, #imm` -> `mov rd, #imm` (bitmask immediate alias)
+        when ix.op == .orr_imm and reg/regIsZero ix.rn.
+            /io/write Tag "mov "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+            return
+        ;; `umov` (32-bit `.s`/64-bit `.d`) and `ins` (general) -> `mov` NEON UAL aliases
+        when ix.op == .umov and (ix.arr == .s4 or ix.arr == .s2 or ix.arr == .d2 or ix.arr == .d1).
+            /io/write Tag "mov "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/writeByte Tag '.'
+            /io/write Tag (elemSuffix ix.arr)
+            /io/writeByte Tag '['
+            /io/writeUInt Tag (U64 ix.imm2)
+            /io/writeByte Tag ']'
+            return
+        when ix.op == .ins_gen.
+            /io/write Tag "mov "
+            writeReg Tag ix.rd
+            /io/writeByte Tag '.'
+            /io/write Tag (elemSuffix ix.arr)
+            /io/writeByte Tag '['
+            /io/writeUInt Tag (U64 ix.imm2)
+            /io/write Tag "], "
+            writeReg Tag ix.rn
+            return
+        ;; `orr vD.<T>, vN.<T>, vN.<T>` -> `mov vD.<T>, vN.<T>`
+        when ix.op == .orr_vec and ix.rn == ix.rm.
+            /io/write Tag "mov "
+            writeVecReg Tag ix.rd ix.arr
+            /io/write Tag ", "
+            writeVecReg Tag ix.rn ix.arr
+            return
+
+    ;; Generic base formatting by opcode group.
+    mn = tbl/opName ix.op
+    match ix.op.
+        .nop | .yield | .wfe | .wfi | .sev | .sevl | .csdb => /io/write Tag mn
+
+        .bti => do
+            /io/write Tag "bti"
+            if ix.flags == 1. /io/write Tag " c"
+            else if ix.flags == 2. /io/write Tag " j"
+            else when ix.flags == 3. /io/write Tag " jc"
+
+        .clrex => do
+            /io/write Tag "clrex"
+            when ix.imm != 15.
+                /io/write Tag " #"
+                /io/writeInt Tag ix.imm
+
+        .isb => do
+            /io/write Tag "isb"
+            when ix.imm != 15.
+                /io/write Tag " #"
+                /io/writeInt Tag ix.imm
+
+        .dsb | .dmb => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            crm = /instr/castWrap U8 ix.imm
+            if inst/barrierOptName crm is val bname.
+                /io/write Tag bname
+            else
+                writeImmHex Tag (U64 crm) opts
+
+        .mrs => do
+            /io/write Tag "mrs "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            if reg/sysRegKnownName ix.imm2 is val sname.
+                /io/write Tag sname
+            else
+                op0 = (ix.imm2 bshr 14) band 3
+                op1 = (ix.imm2 bshr 11) band 7
+                crn = (ix.imm2 bshr 7) band 15
+                crm = (ix.imm2 bshr 3) band 15
+                op2 = ix.imm2 band 7
+                /io/writeByte Tag 's'
+                /io/writeUInt Tag (U64 op0)
+                /io/writeByte Tag '_'
+                /io/writeUInt Tag (U64 op1)
+                /io/write Tag "_c"
+                /io/writeUInt Tag (U64 crn)
+                /io/write Tag "_c"
+                /io/writeUInt Tag (U64 crm)
+                /io/writeByte Tag '_'
+                /io/writeUInt Tag (U64 op2)
+
+        .msr => do
+            /io/write Tag "msr "
+            if reg/sysRegKnownName ix.imm2 is val sname.
+                /io/write Tag sname
+            else
+                op0 = (ix.imm2 bshr 14) band 3
+                op1 = (ix.imm2 bshr 11) band 7
+                crn = (ix.imm2 bshr 7) band 15
+                crm = (ix.imm2 bshr 3) band 15
+                op2 = ix.imm2 band 7
+                /io/writeByte Tag 's'
+                /io/writeUInt Tag (U64 op0)
+                /io/writeByte Tag '_'
+                /io/writeUInt Tag (U64 op1)
+                /io/write Tag "_c"
+                /io/writeUInt Tag (U64 crn)
+                /io/write Tag "_c"
+                /io/writeUInt Tag (U64 crm)
+                /io/writeByte Tag '_'
+                /io/writeUInt Tag (U64 op2)
+            /io/write Tag ", "
+            writeReg Tag ix.rd
+
+        .adr | .adrp => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            if ix.op == .adrp, opts.pc is val pc.
+                page_pc = pc band bnot U64 4095
+                target = /instr/addWrap U64 page_pc (/instr/castWrap U64 ix.imm)
+                writeHexU64 Tag target opts
+            else
+                writePcRelTarget Tag ix.imm opts
+
+        .add_imm | .adds_imm | .sub_imm | .subs_imm => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+            when ix.imm2 == 12. /io/write Tag ", lsl #12"
+
+        .and_imm | .orr_imm | .eor_imm | .ands_imm => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+
+        .movn | .movz | .movk => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+            when ix.imm2 != 0.
+                /io/write Tag ", lsl #"
+                /io/writeUInt Tag (U64 ix.imm2)
+
+        .sbfm | .bfm | .ubfm => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", #"
+            /io/writeInt Tag ix.imm
+            /io/write Tag ", #"
+            /io/writeUInt Tag (U64 ix.imm2)
+
+        .extr => do
+            /io/write Tag "extr "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", #"
+            /io/writeInt Tag ix.imm
+
+        .b | .bl => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writePcRelTarget Tag ix.imm opts
+
+        .b_cond => do
+            /io/write Tag "b."
+            /io/write Tag (inst/condName ix.cond)
+            /io/writeByte Tag ' '
+            writePcRelTarget Tag ix.imm opts
+
+        .cbz | .cbnz => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writePcRelTarget Tag ix.imm opts
+
+        .tbz | .tbnz => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", #"
+            /io/writeUInt Tag (U64 ix.imm2)
+            /io/write Tag ", "
+            writePcRelTarget Tag ix.imm opts
+
+        .br | .blr => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rn
+
+        .ret => do
+            /io/write Tag "ret"
+            unless al and ix.rn == .x30.
+                /io/writeByte Tag ' '
+                writeReg Tag ix.rn
+
+        .svc | .hvc | .smc | .brk | .hlt | .udf => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+
+        .ldr_lit | .ldrsw_lit | .ldr_fp_lit => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writePcRelTarget Tag ix.imm opts
+
+        .stp | .ldp | .ldpsw | .stnp | .ldnp | .stp_fp | .ldp_fp | .stnp_fp | .ldnp_fp => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            writeMemAddr Tag ix 0
+
+        .strb | .ldrb | .ldrsb | .strh | .ldrh | .ldrsh | .str | .ldr | .ldrsw | .sturb | .ldurb | .ldursb | .sturh | .ldurh | .ldursh | .stur | .ldur | .ldursw | .str_fp | .ldr_fp | .stur_fp | .ldur_fp => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeMemAddr Tag ix (accessScaleShift ix)
+
+        .ldxrb | .ldaxrb | .ldxrh | .ldaxrh | .ldxr | .ldaxr | .stlrb | .ldarb | .stlrh | .ldarh | .stlr | .ldar => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", ["
+            writeReg Tag ix.rn
+            /io/writeByte Tag ']'
+
+        .stxrb | .stlxrb | .stxrh | .stlxrh | .stxr | .stlxr => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            writeReg Tag ix.rd
+            /io/write Tag ", ["
+            writeReg Tag ix.rn
+            /io/writeByte Tag ']'
+
+        .ldxp | .ldaxp => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", ["
+            writeReg Tag ix.rn
+            /io/writeByte Tag ']'
+
+        .stxp | .stlxp => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.ra
+            /io/write Tag ", "
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", ["
+            writeReg Tag ix.rn
+            /io/writeByte Tag ']'
+
+        .cas | .casa | .casl | .casal | .casb | .casab | .caslb | .casalb | .cash | .casah | .caslh | .casalh | .swp | .swpa | .swpl | .swpal | .ldadd | .ldadda | .ldaddl | .ldaddal | .ldclr | .ldclra | .ldclrl | .ldclral | .ldeor | .ldeora | .ldeorl | .ldeoral | .ldset | .ldseta | .ldsetl | .ldsetal | .ldsmax | .ldsmaxa | .ldsmaxl | .ldsmaxal | .ldsmin | .ldsmina | .ldsminl | .ldsminal | .ldumax | .ldumaxa | .ldumaxl | .ldumaxal | .ldumin | .ldumina | .lduminl | .lduminal => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", ["
+            writeReg Tag ix.rn
+            /io/writeByte Tag ']'
+
+        .and_reg | .bic_reg | .orr_reg | .orn_reg | .eor_reg | .eon_reg | .ands_reg | .bics_reg | .add_reg | .adds_reg | .sub_reg | .subs_reg => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            when ix.imm2 != 0 or ix.shift != .lsl.
+                /io/write Tag ", "
+                /io/write Tag (inst/shiftName ix.shift)
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+
+        .add_ext | .adds_ext | .sub_ext | .subs_ext => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            /io/write Tag (inst/extendName ix.extend)
+            when ix.imm2 != 0.
+                /io/write Tag " #"
+                /io/writeUInt Tag (U64 ix.imm2)
+
+        .adc | .adcs | .sbc | .sbcs | .udiv | .sdiv | .lslv | .lsrv | .asrv | .rorv | .crc32b | .crc32h | .crc32w | .crc32x | .crc32cb | .crc32ch | .crc32cw | .crc32cx | .smulh | .umulh | .fadd | .fsub | .fmul | .fdiv | .fmax | .fmin | .fmaxnm | .fminnm => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+
+        .ccmn_reg | .ccmp_reg | .fccmp | .fccmpe => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            writeImmHex Tag (U64 ix.imm2) opts
+            /io/write Tag ", "
+            /io/write Tag (inst/condName ix.cond)
+
+        .ccmn_imm | .ccmp_imm => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeImmHex Tag (/instr/castWrap U64 ix.imm) opts
+            /io/write Tag ", "
+            writeImmHex Tag (U64 ix.imm2) opts
+            /io/write Tag ", "
+            /io/write Tag (inst/condName ix.cond)
+
+        .csel | .csinc | .csinv | .csneg | .fcsel => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            /io/write Tag (inst/condName ix.cond)
+
+        .rbit | .rev16 | .rev32 | .rev | .clz | .cls | .fmov_reg | .fmov_gp_to_fp | .fmov_fp_to_gp | .fabs | .fneg | .fsqrt | .fcvt | .frintn | .frintp | .frintm | .frintz | .frinta | .frintx | .frinti | .scvtf | .ucvtf | .fcvtzs | .fcvtzu | .fcvtas | .fcvtau | .fcvtms | .fcvtmu | .fcvtps | .fcvtpu | .fcvtns | .fcvtnu => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+
+        .madd | .msub | .smaddl | .smsubl | .umaddl | .umsubl | .fmadd | .fmsub | .fnmadd | .fnmsub => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+            /io/write Tag ", "
+            writeReg Tag ix.ra
+
+        .fcmp | .fcmpe => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rn
+            /io/write Tag ", "
+            writeReg Tag ix.rm
+
+        .fcmp_zero | .fcmpe_zero => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rn
+            /io/write Tag ", #0.0"
+
+        .fmov_imm => do
+            /io/write Tag "fmov "
+            writeReg Tag ix.rd
+            /io/write Tag ", #"
+            fv = bits/decodeFpImm8 (/instr/castWrap U8 ix.imm)
+            /io/writeF64 Tag fv
+
+        .dup_gen => do
+            /io/write Tag "dup "
+            writeVecReg Tag ix.rd ix.arr
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+
+        .umov | .smov => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeReg Tag ix.rn
+            /io/writeByte Tag '.'
+            /io/write Tag (elemSuffix ix.arr)
+            /io/writeByte Tag '['
+            /io/writeUInt Tag (U64 ix.imm2)
+            /io/writeByte Tag ']'
+
+        .ins_gen => do
+            /io/write Tag "ins "
+            writeReg Tag ix.rd
+            /io/writeByte Tag '.'
+            /io/write Tag (elemSuffix ix.arr)
+            /io/writeByte Tag '['
+            /io/writeUInt Tag (U64 ix.imm2)
+            /io/write Tag "], "
+            writeReg Tag ix.rn
+
+        .not_vec | .neg_vec | .abs_vec | .fsqrt_vec | .fabs_vec | .fneg_vec | .scvtf_vec | .ucvtf_vec | .fcvtzs_vec | .fcvtzu_vec | .cnt_vec => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeVecReg Tag ix.rd ix.arr
+            /io/write Tag ", "
+            writeVecReg Tag ix.rn ix.arr
+
+        .addv_vec | .smaxv_vec | .sminv_vec | .umaxv_vec | .uminv_vec => do
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeReg Tag ix.rd
+            /io/write Tag ", "
+            writeVecReg Tag ix.rn ix.arr
+
+        .ext_vec => do
+            /io/write Tag "ext "
+            writeVecReg Tag ix.rd ix.arr
+            /io/write Tag ", "
+            writeVecReg Tag ix.rn ix.arr
+            /io/write Tag ", "
+            writeVecReg Tag ix.rm ix.arr
+            /io/write Tag ", #"
+            /io/writeInt Tag ix.imm
+
+        _ => do
+            ;; 3-operand AdvSIMD vector ops
+            /io/write Tag mn
+            /io/writeByte Tag ' '
+            writeVecReg Tag ix.rd ix.arr
+            /io/write Tag ", "
+            writeVecReg Tag ix.rn ix.arr
+            /io/write Tag ", "
+            writeVecReg Tag ix.rm ix.arr
+
+;;; Formats `ix` in standard ARM UAL syntax with default options.
+public format = fun Tag: Symbol, ix: inst/Instruction -> () with [/io/Out Tag].
+    formatWith Tag ix inst/FormatOptions{}
+
+;;; Formats `ix` into a fixed caller-provided byte slice, returning the written byte count.
+public formatToSlice = fun
+    buf: ptr $R slice U8
+    ix: inst/Instruction
+    opts: inst/FormatOptions
+-> USize with [/mem/ReadWrite R].
+    stream = local /io/fixedBufferStream buf
+    stream.runOut 'Fmt. fun (). formatWith 'Fmt ix opts
+    stream.pos
+
+;;; Default `/io/Format` instance for `Instruction` (ARM UAL syntax).
+public inst_format = instance /io/Format inst/Instruction.
+    Effects = []
+    format = fun self: inst/Instruction -> () with [/io/Out 'Fmt].
+        format 'Fmt self

@@ -1,0 +1,38 @@
+;;; Public Tess facade for the standalone `aarch64` encode / decode / disassemble library.
+
+public reg = ~/aarch64/reg
+public bits = ~/aarch64/bits
+public inst = ~/aarch64/inst
+public table = ~/aarch64/table
+public enc = ~/aarch64/encode
+public dec = ~/aarch64/decode
+public fmt = ~/aarch64/format
+
+public Reg = reg/Reg
+public Arrangement = reg/Arrangement
+public regName = reg/regName
+public regHwId = reg/regHwId
+public regWidth = reg/regWidth
+
+public Op = inst/Op
+public opName = table/opName
+public Cond = inst/Cond
+public ShiftKind = inst/ShiftKind
+public ExtendKind = inst/ExtendKind
+public AddrMode = inst/AddrMode
+public BarrierOpt = inst/BarrierOpt
+public Instruction = inst/Instruction
+public DecodedItem = inst/DecodedItem
+public DecodeError = inst/DecodeError
+public EncodeError = inst/EncodeError
+public FormatOptions = inst/FormatOptions
+
+public encode = enc/encode
+public encodeBytes = enc/encodeBytes
+public decode = dec/decode
+public decodeBytes = dec/decodeBytes
+public Disassembler = dec/Disassembler
+public disassembler = dec/disassembler
+public format = fmt/format
+public formatWith = fmt/formatWith
+public formatToSlice = fmt/formatToSlice

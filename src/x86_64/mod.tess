@@ -1,0 +1,38 @@
+;;; Public Tess facade for the standalone `x86_64` encode / decode / disassemble library.
+
+public reg = ~/x86_64/reg
+public bits = ~/x86_64/bits
+public inst = ~/x86_64/inst
+public table = ~/x86_64/table
+public enc = ~/x86_64/encode
+public dec = ~/x86_64/decode
+public fmt = ~/x86_64/format
+
+public Register = reg/Register
+public regName = reg/regName
+public regWidth = reg/regWidth
+public regId = reg/regId
+
+public Tag = inst/Tag
+public tagName = table/tagName
+public MemSize = inst/MemSize
+public Mem = inst/Mem
+public OperandKind = inst/OperandKind
+public Operand = inst/Operand
+public Instruction = inst/Instruction
+public EncodedBytes = inst/EncodedBytes
+public DecodeResult = inst/DecodeResult
+public DecodedItem = inst/DecodedItem
+public DecodeError = inst/DecodeError
+public EncodeError = inst/EncodeError
+public Syntax = inst/Syntax
+public FormatOptions = inst/FormatOptions
+
+public encode = enc/encode
+public encodeInto = enc/encodeInto
+public decode = dec/decode
+public Disassembler = dec/Disassembler
+public disassembler = dec/disassembler
+public format = fmt/format
+public formatWith = fmt/formatWith
+public formatToSlice = fmt/formatToSlice

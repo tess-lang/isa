@@ -1,0 +1,357 @@
+;;; Pure-Tess build script for standalone `x86_64` and `aarch64` ISA libraries.
+;;;
+;;; Usage:
+;;;   tess build --list-steps
+;;;   tess build [libs|libx86_64|libaarch64|test|test-native|test-wasm|test-diff|test-c|check|fmt-check]
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private buildOneLib = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    lib_stem: ptr $Rs slice U8
+    entry_rel: ptr $Re slice U8
+    hdr_name: ptr $Rh slice U8
+-> () with [/mem/Read Rs, /mem/Read Re, /mem/Read Rh, ...(/build/NativeBuildEffects R)].
+    mode = ctx.mode ()
+    host_os = ctx.hostOs ()
+    is_win = host_os == .windows
+    is_mac = host_os == .macos
+
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    inc_dir = local ctx.outPath "include"
+    defer inc_dir.deinit ()
+    /fs/mkdir R (lib_dir.slice ())
+    /fs/mkdir R (inc_dir.slice ())
+
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    entry_p = local ctx.path entry_rel
+    defer entry_p.deinit ()
+
+    static_name = local (OwnedStr R).empty
+    defer static_name.deinit ()
+    if is_win.
+        static_name.appendSlice "lib/"
+        static_name.appendSlice lib_stem
+        static_name.appendSlice ".lib"
+    else
+        static_name.appendSlice "lib/lib"
+        static_name.appendSlice lib_stem
+        static_name.appendSlice ".a"
+
+    static_out = local ctx.outPath (static_name.slice ())
+    defer static_out.deinit ()
+
+    hdr_rel = local (OwnedStr R).empty
+    defer hdr_rel.deinit ()
+    hdr_rel.appendSlice "include/"
+    hdr_rel.appendSlice hdr_name
+    hdr_out = local ctx.outPath (hdr_rel.slice ())
+    defer hdr_out.deinit ()
+
+    hdr_flag = local (OwnedStr R).empty
+    defer hdr_flag.deinit ()
+    hdr_flag.appendSlice "--emit-header="
+    hdr_flag.appendSlice (hdr_out.slice ())
+
+    msg_a = local (OwnedStr R).empty
+    defer msg_a.deinit ()
+    msg_a.appendSlice "Building static library + header: "
+    msg_a.appendSlice (static_name.slice ())
+    msg_a.appendSlice " + "
+    msg_a.appendSlice (hdr_rel.slice ())
+    ctx.log (msg_a.slice ())
+
+    cs = local ctx.tessCmd ()
+    defer cs.deinit ()
+    cs.arg "build"
+    cs.arg "--no-build-script"
+    cs.arg "--target=native"
+    cs.arg "--emit=staticlib"
+    cs.arg "--mode"
+    cs.arg mode
+    cs.arg "--manifest"
+    cs.arg (man_p.slice ())
+    ctx.addStdlibFlag @cs
+    cs.arg (hdr_flag.slice ())
+    cs.arg "-o"
+    cs.arg (static_out.slice ())
+    cs.arg (entry_p.slice ())
+    cs.setCwd (ctx.rootDir ())
+    ctx.runChecked @cs "failed to build static library"
+
+    unless is_win.
+        shared_name = local (OwnedStr R).empty
+        defer shared_name.deinit ()
+        shared_name.appendSlice "lib/lib"
+        shared_name.appendSlice lib_stem
+        shared_name.appendSlice (if is_mac. ".dylib" else ".so")
+        shared_out = local ctx.outPath (shared_name.slice ())
+        defer shared_out.deinit ()
+
+        msg_so = local (OwnedStr R).empty
+        defer msg_so.deinit ()
+        msg_so.appendSlice "Building shared library: "
+        msg_so.appendSlice (shared_name.slice ())
+        ctx.log (msg_so.slice ())
+
+        cd = local ctx.tessCmd ()
+        defer cd.deinit ()
+        cd.arg "build"
+        cd.arg "--no-build-script"
+        cd.arg "--target=native"
+        cd.arg "--emit=sharedlib"
+        cd.arg "--mode"
+        cd.arg mode
+        cd.arg "--manifest"
+        cd.arg (man_p.slice ())
+        ctx.addStdlibFlag @cd
+        cd.arg "-o"
+        cd.arg (shared_out.slice ())
+        cd.arg (entry_p.slice ())
+        cd.setCwd (ctx.rootDir ())
+        ctx.runChecked @cd "failed to build shared library"
+
+private buildLibX86_64 = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    buildOneLib ctx "x86_64" "src/x86_64/c_api.tess" "x86_64.h"
+
+private buildLibAArch64 = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    buildOneLib ctx "aarch64" "src/aarch64/c_api.tess" "aarch64.h"
+
+private runTestTarget = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    target: ptr $Rt slice U8
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    x86_t = local ctx.path "test/x86_64_test.tess"
+    defer x86_t.deinit ()
+    arm_t = local ctx.path "test/aarch64_test.tess"
+    defer arm_t.deinit ()
+
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "test"
+    cmd.arg "--target"
+    cmd.arg target
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.arg (x86_t.slice ())
+    cmd.arg (arm_t.slice ())
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "ISA unit and property tests failed"
+
+private testNative = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running x86_64 & aarch64 unit and round-trip property tests (native)"
+    runTestTarget ctx "native"
+
+private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running x86_64 & aarch64 unit and round-trip property tests (wasm32)"
+    runTestTarget ctx "wasm32"
+
+private testDiff = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Building and running differential verification oracle (objdump / as / llvm-mc)"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    drv_src = local ctx.path "test/diff_oracle.tess"
+    defer drv_src.deinit ()
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    tmp_dir = local ctx.outPath "tmp/diff_oracle"
+    defer tmp_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+    /fs/mkdir R (tmp_dir.slice ())
+
+    is_win = ctx.hostOs () == .windows
+    drv_bin = local ctx.outPath (if is_win. "bin/diff_oracle.exe" else "bin/diff_oracle")
+    defer drv_bin.deinit ()
+
+    cb = local ctx.tessCmd ()
+    defer cb.deinit ()
+    cb.arg "build"
+    cb.arg "--no-build-script"
+    cb.arg "--target=native"
+    cb.arg "--mode"
+    cb.arg (ctx.mode ())
+    cb.arg "--manifest"
+    cb.arg (man_p.slice ())
+    ctx.addStdlibFlag @cb
+    cb.arg "-o"
+    cb.arg (drv_bin.slice ())
+    cb.arg (drv_src.slice ())
+    cb.setCwd (ctx.rootDir ())
+    ctx.runChecked @cb "failed to compile test/diff_oracle.tess"
+
+    cr = local (/process/Command R).init (drv_bin.slice ())
+    defer cr.deinit ()
+    cr.arg (tmp_dir.slice ())
+    cr.setCwd (ctx.rootDir ())
+    ctx.runChecked @cr "differential verification oracle failed"
+
+private checkHeaderClean = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    hdr_path: ptr $Rp slice U8
+    required_pfx: ptr $Rq slice U8
+-> () with [/mem/Read Rp, /mem/Read Rq, ...(/build/NativeBuildEffects R)].
+    data = /fs/readFile R hdr_path
+    defer when data.len > 0. /mem/free data
+    when /str/contains data "tess_t".
+        /ctrl/fail 'HeaderHygiene "generated C header leaked internal tess_t typedef"
+    unless /str/contains data required_pfx.
+        /ctrl/fail 'HeaderHygiene "generated C header missing expected public API symbols"
+
+private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Verifying generated C11 headers and linking C11 consumer against libx86_64 + libaarch64"
+    host_os = ctx.hostOs ()
+    is_win = host_os == .windows
+    is_mac = host_os == .macos
+    cc_bin = ctx.resolveCc ()
+
+    inc_dir = local ctx.outPath "include"
+    defer inc_dir.deinit ()
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+
+    x86_h = local ctx.outPath "include/x86_64.h"
+    defer x86_h.deinit ()
+    arm_h = local ctx.outPath "include/aarch64.h"
+    defer arm_h.deinit ()
+    checkHeaderClean ctx (x86_h.slice ()) "x86_64_decode"
+    checkHeaderClean ctx (arm_h.slice ()) "aarch64_decode"
+
+    c_src = local ctx.path "test/c_consumer.c"
+    defer c_src.deinit ()
+    x86_a = local ctx.outPath (if is_win. "lib/x86_64.lib" else "lib/libx86_64.a")
+    defer x86_a.deinit ()
+    arm_a = local ctx.outPath (if is_win. "lib/aarch64.lib" else "lib/libaarch64.a")
+    defer arm_a.deinit ()
+
+    exe_static = local ctx.outPath (if is_win. "bin/c_consumer_static.exe" else "bin/c_consumer_static")
+    defer exe_static.deinit ()
+
+    cc1 = local (/process/Command R).init cc_bin
+    defer cc1.deinit ()
+    cc1.arg "-std=c11"
+    cc1.arg "-Wall"
+    cc1.arg "-Wextra"
+    cc1.arg "-Werror"
+    when not is_win and not is_mac. cc1.arg "-no-pie"
+    cc1.arg "-I"
+    cc1.arg (inc_dir.slice ())
+    cc1.arg (c_src.slice ())
+    cc1.arg (x86_a.slice ())
+    cc1.arg (arm_a.slice ())
+    unless is_win.
+        cc1.arg "-lm"
+        cc1.arg "-lpthread"
+    cc1.arg "-o"
+    cc1.arg (exe_static.slice ())
+    ctx.runChecked @cc1 "failed to compile/link static C11 consumer"
+
+    r1 = local (/process/Command R).init (exe_static.slice ())
+    defer r1.deinit ()
+    ctx.runChecked @r1 "static C11 consumer failed"
+
+    unless is_win.
+        x86_so = local ctx.outPath (if is_mac. "lib/libx86_64.dylib" else "lib/libx86_64.so")
+        defer x86_so.deinit ()
+        arm_so = local ctx.outPath (if is_mac. "lib/libaarch64.dylib" else "lib/libaarch64.so")
+        defer arm_so.deinit ()
+        exe_shared = local ctx.outPath "bin/c_consumer_shared"
+        defer exe_shared.deinit ()
+        rpath = local (OwnedStr R).empty
+        defer rpath.deinit ()
+        rpath.appendSlice "-Wl,-rpath,"
+        rpath.appendSlice (lib_dir.slice ())
+
+        cc2 = local (/process/Command R).init cc_bin
+        defer cc2.deinit ()
+        cc2.arg "-std=c11"
+        cc2.arg "-Wall"
+        cc2.arg "-Wextra"
+        cc2.arg "-Werror"
+        cc2.arg "-I"
+        cc2.arg (inc_dir.slice ())
+        cc2.arg (c_src.slice ())
+        cc2.arg (x86_so.slice ())
+        cc2.arg (arm_so.slice ())
+        cc2.arg (rpath.slice ())
+        cc2.arg "-lm"
+        cc2.arg "-lpthread"
+        cc2.arg "-o"
+        cc2.arg (exe_shared.slice ())
+        ctx.runChecked @cc2 "failed to compile/link shared C11 consumer"
+
+        r2 = local (/process/Command R).init (exe_shared.slice ())
+        defer r2.deinit ()
+        ctx.runChecked @r2 "shared C11 consumer failed"
+
+private checkTarget = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    target: ptr $Rt slice U8
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    entry_p = local ctx.path "src/lib.tess"
+    defer entry_p.deinit ()
+
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "check"
+    cmd.arg "--target"
+    cmd.arg target
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.arg (entry_p.slice ())
+    ctx.runChecked @cmd "ISA check failed"
+
+private runCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Checking isa/src/lib.tess (native & wasm32)"
+    checkTarget ctx "native"
+    checkTarget ctx "wasm32"
+
+private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Checking Tess formatting across isa/"
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "fmt"
+    cmd.arg "--check"
+    cmd.arg "src"
+    cmd.arg "test/x86_64_test.tess"
+    cmd.arg "test/aarch64_test.tess"
+    cmd.arg "test/diff_oracle.tess"
+    cmd.arg "build.tess"
+    cmd.arg "package.tess"
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "ISA formatting check failed"
+
+public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+    s_x86 = b.addNamedTask "libx86_64" "Build libx86_64 static/shared library and x86_64.h" buildLibX86_64
+    s_arm = b.addNamedTask "libaarch64" "Build libaarch64 static/shared library and aarch64.h" buildLibAArch64
+    s_libs = b.step "libs" "Build both libx86_64 and libaarch64 static/shared libraries and headers"
+    b.dependOn s_libs s_x86
+    b.dependOn s_libs s_arm
+
+    s_native = b.addNamedTask "test-native" "Run x86_64 & aarch64 unit and property tests on native" testNative
+    s_wasm = b.addNamedTask "test-wasm" "Run x86_64 & aarch64 unit and property tests on wasm32" testWasm
+    s_diff = b.addNamedTask "test-diff" "Run differential checks against objdump / as / llvm-mc" testDiff
+    s_c = b.addNamedTask "test-c" "Build and run C11 consumer tests against libx86_64 and libaarch64" testC
+    b.dependOn s_c s_libs
+
+    s_check = b.addNamedTask "check" "Typecheck and lower isa/src/lib.tess (native & wasm32)" runCheck
+    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across isa/" runFmtCheck
+
+    s_test = b.step "test" "Run full ISA verification suite (libs, native, wasm32, diff oracle, C11, fmt)"
+    b.dependOn s_test s_native
+    b.dependOn s_test s_wasm
+    b.dependOn s_test s_diff
+    b.dependOn s_test s_c
+    b.dependOn s_test s_fmt
+
+    _ = b.aliasStep "default" "Default step (runs full ISA verification suite)" s_test

@@ -1,0 +1,446 @@
+;;; Bitpacked 32-bit AArch64 hardware instruction word layouts and immediate codecs.
+;;; Mirrors Zig's `arch/aarch64/bits.zig` bit-exact 32-bit hardware framing.
+
+public U1 = /comptime/bitInt false 1
+public U2 = /comptime/bitInt false 2
+public U3 = /comptime/bitInt false 3
+public U4 = /comptime/bitInt false 4
+public U5 = /comptime/bitInt false 5
+public U6 = /comptime/bitInt false 6
+public U7 = /comptime/bitInt false 7
+public U8b = /comptime/bitInt false 8
+public U9 = /comptime/bitInt false 9
+public U12 = /comptime/bitInt false 12
+public U14 = /comptime/bitInt false 14
+public U15 = /comptime/bitInt false 15
+public U16b = /comptime/bitInt false 16
+public U19 = /comptime/bitInt false 19
+public U26 = /comptime/bitInt false 26
+
+;;; PC-relative address (`ADR` / `ADRP`).
+public PcRel = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .immhi: U19 = 0
+    .fixed: U5 = 0x10
+    .immlo: U2 = 0
+    .op: U1 = 0
+}
+
+;;; Add/subtract immediate (`ADD`/`ADDS`/`SUB`/`SUBS`).
+public AddSubImm = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .imm12: U12 = 0
+    .sh: U1 = 0
+    .fixed: U6 = 0x22
+    .s: U1 = 0
+    .op: U1 = 0
+    .sf: U1 = 0
+}
+
+;;; Logical immediate (`AND`/`ORR`/`EOR`/`ANDS`).
+public LogicalImm = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .imms: U6 = 0
+    .immr: U6 = 0
+    .n: U1 = 0
+    .fixed: U6 = 0x24
+    .opc: U2 = 0
+    .sf: U1 = 0
+}
+
+;;; Move wide immediate (`MOVN`/`MOVZ`/`MOVK`).
+public MoveWide = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .imm16: U16b = 0
+    .hw: U2 = 0
+    .fixed: U6 = 0x25
+    .opc: U2 = 0
+    .sf: U1 = 0
+}
+
+;;; Bitfield (`SBFM`/`BFM`/`UBFM`).
+public Bitfield = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .imms: U6 = 0
+    .immr: U6 = 0
+    .n: U1 = 0
+    .fixed: U6 = 0x26
+    .opc: U2 = 0
+    .sf: U1 = 0
+}
+
+;;; Extract (`EXTR`).
+public Extract = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .imms: U6 = 0
+    .rm: U5 = 0
+    .o0: U1 = 0
+    .n: U1 = 0
+    .fixed: U6 = 0x27
+    .op21: U2 = 0
+    .sf: U1 = 0
+}
+
+;;; Unconditional branch immediate (`B`/`BL`).
+public BranchImm = struct [/attr/bitpacked] {
+    .imm26: U26 = 0
+    .fixed: U5 = 0x05
+    .op: U1 = 0
+}
+
+;;; Conditional branch immediate (`B.cond`).
+public CondBranch = struct [/attr/bitpacked] {
+    .cond: U4 = 0
+    .o0: U1 = 0
+    .imm19: U19 = 0
+    .fixed: U8b = 0x54
+}
+
+;;; Compare and branch immediate (`CBZ`/`CBNZ`).
+public CompareBranch = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .imm19: U19 = 0
+    .op: U1 = 0
+    .fixed: U6 = 0x1A
+    .sf: U1 = 0
+}
+
+;;; Test and branch immediate (`TBZ`/`TBNZ`).
+public TestBranch = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .imm14: U14 = 0
+    .b40: U5 = 0
+    .op: U1 = 0
+    .fixed: U6 = 0x1B
+    .b5: U1 = 0
+}
+
+;;; Unconditional branch register (`BR`/`BLR`/`RET`).
+public BranchReg = struct [/attr/bitpacked] {
+    .op4: U5 = 0
+    .rn: U5 = 0
+    .op3: U6 = 0
+    .op2: U5 = 0x1F
+    .opc: U4 = 0
+    .fixed: U7 = 0x6B
+}
+
+;;; Exception generation (`SVC`/`HVC`/`SMC`/`BRK`/`HLT`).
+public ExceptionGen = struct [/attr/bitpacked] {
+    .ll: U2 = 0
+    .op2: U3 = 0
+    .imm16: U16b = 0
+    .opc: U3 = 0
+    .fixed: U8b = 0xD4
+}
+
+;;; Memory barriers & CLREX (`DMB`/`DSB`/`ISB`/`CLREX`).
+public BarrierWord = struct [/attr/bitpacked] {
+    .rt: U5 = 0x1F
+    .op2: U3 = 0
+    .crm: U4 = 0
+    .crn: U4 = 3
+    .fixed: U16b = 0xD503
+}
+
+;;; System register transfer (`MRS`/`MSR`).
+public SysRegWord = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .op2: U3 = 0
+    .crm: U4 = 0
+    .crn: U4 = 0
+    .op1: U3 = 0
+    .o0: U1 = 0
+    .fixed_lo: U1 = 1
+    .l: U1 = 0
+    .fixed_hi: U10_pad = 0
+}
+
+private U10_pad = /comptime/bitInt false 10
+
+;;; Load register literal (`LDR`/`LDRSW`/FP `LDR`).
+public LoadLiteral = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .imm19: U19 = 0
+    .fixed0: U2 = 0
+    .v: U1 = 0
+    .fixed1: U3 = 3
+    .opc: U2 = 0
+}
+
+;;; Load/Store register pair (`LDP`/`STP`/`LDPSW`/`LDNP`/`STNP`).
+public LoadStorePair = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .rn: U5 = 0
+    .rt2: U5 = 0
+    .imm7: U7 = 0
+    .l: U1 = 0
+    .mode: U3 = 2
+    .v: U1 = 0
+    .fixed: U3 = 5
+    .opc: U2 = 0
+}
+
+;;; Load/Store register with unsigned scaled offset.
+public LoadStoreUImm = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .rn: U5 = 0
+    .imm12: U12 = 0
+    .opc: U2 = 0
+    .fixed0: U2 = 1
+    .v: U1 = 0
+    .fixed1: U3 = 7
+    .size: U2 = 0
+}
+
+;;; Load/Store register with unscaled/pre/post 9-bit signed offset.
+public LoadStoreImm9 = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .rn: U5 = 0
+    .mode: U2 = 0
+    .imm9: U9 = 0
+    .fixed0: U1 = 0
+    .opc: U2 = 0
+    .fixed1: U2 = 0
+    .v: U1 = 0
+    .fixed2: U3 = 7
+    .size: U2 = 0
+}
+
+;;; Load/Store register with register offset.
+public LoadStoreRegOff = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .rn: U5 = 0
+    .fixed0: U2 = 2
+    .s: U1 = 0
+    .option: U3 = 3
+    .rm: U5 = 0
+    .fixed1: U1 = 1
+    .opc: U2 = 0
+    .fixed2: U2 = 0
+    .v: U1 = 0
+    .fixed3: U3 = 7
+    .size: U2 = 0
+}
+
+;;; Load/Store exclusive & ordered (`LDXR`/`STXR`/`LDAR`/`STLR`/`CAS`).
+public LoadStoreExcl = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .rn: U5 = 0
+    .rt2: U5 = 0x1F
+    .o0: U1 = 0
+    .rs: U5 = 0x1F
+    .o1: U1 = 0
+    .l: U1 = 0
+    .o2: U1 = 0
+    .fixed: U6 = 0x08
+    .size: U2 = 0
+}
+
+;;; ARMv8.1 LSE atomic memory operation (`LDADD*`/`SWP*`/etc.).
+public AtomicLse = struct [/attr/bitpacked] {
+    .rt: U5 = 0
+    .rn: U5 = 0
+    .fixed0: U2 = 0
+    .opc: U3 = 0
+    .o3: U1 = 0
+    .rs: U5 = 0
+    .fixed1: U1 = 1
+    .r: U1 = 0
+    .a: U1 = 0
+    .fixed2: U6 = 0x38
+    .size: U2 = 0
+}
+
+;;; Logical / Add-Sub shifted register (`AND`/`ORR`/`EOR`/`ADD`/`SUB`).
+public DataShiftReg = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .imm6: U6 = 0
+    .rm: U5 = 0
+    .n: U1 = 0
+    .shift: U2 = 0
+    .fixed: U5 = 0x0A
+    .opc: U2 = 0
+    .sf: U1 = 0
+}
+
+;;; Add/Sub extended register (`ADD`/`ADDS`/`SUB`/`SUBS`).
+public AddSubExtReg = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .imm3: U3 = 0
+    .option: U3 = 0
+    .rm: U5 = 0
+    .fixed: U8b = 0x59
+    .s: U1 = 0
+    .op: U1 = 0
+    .sf: U1 = 0
+}
+
+;;; Conditional select (`CSEL`/`CSINC`/`CSINV`/`CSNEG`).
+public CondSelect = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .op2: U2 = 0
+    .cond: U4 = 0
+    .rm: U5 = 0
+    .fixed: U8b = 0xD4
+    .s: U1 = 0
+    .op: U1 = 0
+    .sf: U1 = 0
+}
+
+;;; Conditional compare register/immediate (`CCMN`/`CCMP`).
+public CondCmp = struct [/attr/bitpacked] {
+    .nzcv: U4 = 0
+    .o3: U1 = 0
+    .rn: U5 = 0
+    .o2: U1 = 0
+    .imm_flag: U1 = 0
+    .cond: U4 = 0
+    .rm_or_imm5: U5 = 0
+    .fixed: U8b = 0xD2
+    .s: U1 = 1
+    .op: U1 = 0
+    .sf: U1 = 0
+}
+
+;;; Data processing 3-source (`MADD`/`MSUB`/`SMADDL`/`UMADDL`/`SMULH`/`UMULH`).
+public DataProc3Src = struct [/attr/bitpacked] {
+    .rd: U5 = 0
+    .rn: U5 = 0
+    .ra: U5 = 0
+    .o0: U1 = 0
+    .rm: U5 = 0
+    .op31: U3 = 0
+    .fixed: U5 = 0x1B
+    .op54: U2 = 0
+    .sf: U1 = 0
+}
+
+;;; Packs any 32-bit bitpacked struct into a raw `U32` instruction word.
+public toU32 = fun s: $T -> U32.
+    /unsafe/eraseAction (/refl/bitCast U32 s)
+
+;;; Unpacks a raw `U32` instruction word into any 32-bit bitpacked struct `T`.
+public fromU32 = fun T: Type, w: U32 -> T.
+    /unsafe/eraseAction (/refl/bitCast T w)
+
+;;; Sign-extends an `n`-bit unsigned bit pattern (`1 <= n <= 32`) into `I64`.
+public signExtend = fun v: U64, bits: U8 -> I64.
+    shift = 64 - bits
+    /instr/castWrap I64 ((/instr/castWrap I64 (v bshl shift)) bshr shift)
+
+;;; Encoded ARMv8 logical bitmask immediate fields (`N:1`, `immr:6`, `imms:6`).
+public BitmaskImm = struct {
+    .n: U8 = 0
+    .immr: U8 = 0
+    .imms: U8 = 0
+}
+
+private rotrWidth = fun v_in: U64, rot: U8, width: U8 -> U64.
+    r = rot % width
+    when r == 0. return v_in
+    mask : U64 = if width == 64. 0xFFFFFFFFFFFFFFFF else (U64 1 bshl width) - 1
+    v = v_in band mask
+    ((v bshr r) bor (v bshl (width - r))) band mask
+
+;;; Decodes ARMv8 logical bitmask `(n, immr, imms)` into a 32-bit or 64-bit bitmask value.
+public decodeBitmaskImm = fun n: U8, immr: U8, imms: U8, is_64: Bool -> opt U64.
+    when not is_64 and n != 0. return null
+    combined = ((n band 1) bshl 6) bor (bnot imms band 0x3F)
+    when combined == 0. return null
+    len : U8 = 7 - /instr/castWrap U8 (/bits/clz (U8 combined))
+    when len < 1. return null
+    esize : U8 = U8 1 bshl len
+    levels : U8 = esize - 1
+    s = imms band levels
+    r = immr band levels
+    when s == levels. return null
+    ones = s + 1
+    welem : U64 = if ones == 64. 0xFFFFFFFFFFFFFFFF else (U64 1 bshl ones) - 1
+    rot_elem = rotrWidth welem r esize
+    ;; Replicate `rot_elem` across the full 64-bit (or 32-bit) width.
+    res = local rot_elem
+    cur = local esize
+    target : U8 = if is_64. 64 else 32
+    while cur < target.
+        res <- res bor (res bshl cur)
+        cur <- cur * 2
+    res
+
+;;; Encodes a 32-bit or 64-bit immediate into ARMv8 logical bitmask `(N, immr, imms)`, or `null` if unencodable.
+public encodeBitmaskImm = fun val_in: U64, is_64: Bool -> opt BitmaskImm.
+    v = if is_64. val_in else val_in band 0xFFFFFFFF
+    all_ones : U64 = if is_64. 0xFFFFFFFFFFFFFFFF else 0xFFFFFFFF
+    when v == 0 or v == all_ones. return null
+
+    ;; Find smallest repeating power-of-two element size (`2..64`).
+    size = local (if is_64. U8 64 else U8 32)
+    cur_v = local v
+    while size > 2.
+        half = size / 2
+        half_mask = (U64 1 bshl half) - 1
+        lo = cur_v band half_mask
+        hi = (cur_v bshr half) band half_mask
+        if lo == hi.
+            size <- half
+            cur_v <- lo
+        else
+            break
+
+    elem_mask : U64 = if size == 64. 0xFFFFFFFFFFFFFFFF else (U64 1 bshl size) - 1
+    elem = cur_v band elem_mask
+
+    ;; Rotate right until bit 0 is 1 and top bit `(size - 1)` is 0.
+    top_bit = U64 1 bshl (size - 1)
+    r = local U8 0
+    rot = local elem
+    while r < size.
+        when rot band 1 == 1 and rot band top_bit == 0. break
+        rot <- rotrWidth elem (r + 1) size
+        r <- r + 1
+    when r >= size. return null
+
+    ;; Verify `rot` is a single contiguous run of ones from bit 0 (`(rot & (rot + 1)) == 0`).
+    when rot band (rot + 1) != 0. return null
+
+    ones = /instr/castWrap U8 (/bits/popcnt rot)
+    when ones == 0 or ones >= size. return null
+
+    n : U8 = if size == 64. 1 else 0
+    immr : U8 = (size - r) % size
+    ;; Top bits of `imms` encode `~(2 * size - 1)` masked to 6 bits; low bits encode `ones - 1`.
+    size_hdr = if size == 64. U8 0 else bnot size * 2 - 1 band 0x3F
+    imms : U8 = size_hdr bor (ones - 1)
+    BitmaskImm{ .n = n, .immr = immr, .imms = imms }
+
+;;; Decodes ARMv8 8-bit floating-point immediate (`a:b:c:d:e:f:g:h`) into IEEE-754 `F64`.
+public decodeFpImm8 = fun imm8: U8 -> F64.
+    sign = U64 ((imm8 bshr 7) band 1) bshl 63
+    b = (imm8 bshr 6) band 1
+    not_b = U64 (bnot b band 1)
+    b_rep : U64 = if b == 1. 0xFF else 0
+    cd = U64 ((imm8 bshr 4) band 3)
+    exp = ((not_b bshl 10) bor (b_rep bshl 2) bor cd) bshl 52
+    mant = U64 (imm8 band 0xF) bshl 48
+    /refl/bitCast F64 (sign bor exp bor mant)
+
+;;; Encodes an IEEE-754 `F64` into ARMv8 8-bit FP immediate (`imm8`), or `null` if not representable.
+public encodeFpImm8 = fun v: F64 -> opt U8.
+    raw = /refl/bitCast U64 v
+    ;; Low 48 mantissa bits must all be zero.
+    when raw band 0x0000FFFFFFFFFFFF != 0. return null
+    sign = /instr/castWrap U8 ((raw bshr 63) band 1)
+    exp = (raw bshr 52) band 0x7FF
+    ;; Exponent must be in `0x3FC..=0x403` (`1020..=1027`, i.e. 2^-3 .. 2^4).
+    when exp < 0x3FC or exp > 0x403. return null
+    b = /instr/castWrap U8 ((exp bshr 2) band 1)
+    cd = /instr/castWrap U8 (exp band 3)
+    efgh = /instr/castWrap U8 ((raw bshr 48) band 0xF)
+    (sign bshl 7) bor (b bshl 6) bor (cd bshl 4) bor efgh

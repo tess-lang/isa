@@ -1,0 +1,672 @@
+;;; Table-driven `x86_64` machine-code decoder and streaming `Disassembler`.
+
+reg = ~/x86_64/reg
+bits = ~/x86_64/bits
+inst = ~/x86_64/inst
+tbl = ~/x86_64/table
+
+private readLe16 = fun bytes: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    /bits/readLeU16 bytes off
+
+private readLe32 = fun bytes: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    /bits/readLeU32 bytes off
+
+private readLe64 = fun bytes: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+    /bits/readLeU64 bytes off
+
+private signExtend8 = fun b: U8 -> I64.
+    I64 (/instr/castWrap I8 b)
+
+private signExtend16 = fun v: U16 -> I64.
+    I64 (/instr/castWrap I16 v)
+
+private signExtend32 = fun v: U32 -> I64.
+    I64 (/instr/castWrap I32 v)
+
+private segFromByte = fun b: U8 -> opt reg/Register.
+    if b == 0x26. .es
+    else if b == 0x2E. .cs
+    else if b == 0x36. .ss
+    else if b == 0x3E. .ds
+    else if b == 0x64. .fs
+    else if b == 0x65. .gs
+    else null
+
+private segFlagFromByte = fun b: U8 -> U16.
+    if b == 0x26. bits/PFX_SEG_ES
+    else if b == 0x2E. bits/PFX_SEG_CS
+    else if b == 0x36. bits/PFX_SEG_SS
+    else if b == 0x3E. bits/PFX_SEG_DS
+    else if b == 0x64. bits/PFX_SEG_FS
+    else if b == 0x65. bits/PFX_SEG_GS
+    else 0
+
+private resolveOpWidth = fun d: tbl/EncodingDesc, rex_w: Bool, has_66: Bool -> U16.
+    match d.size.
+        .fixed => 0
+        .scalable => if rex_w. 64 else if has_66. 16 else 32
+        .scale_32_64 => if rex_w. 64 else 32
+        .w0 => 32
+        .w1 => 64
+        .w16 => 16
+        .def64 => if has_66 and not rex_w. 16 else 64
+        .def64_only => 64
+
+private memSizeForSpec = fun spec: tbl/OpSpec, op_w: U16 -> inst/MemSize.
+    match spec.
+        .rm8 | .r32_m8 => .byte
+        .rm16 | .m16 | .xmm_m16 | .r32_m16 => .word
+        .rm32 | .m32 | .xmm_m32 => .dword
+        .rm64 | .m64 | .xmm_m64 => .qword
+        .m128 | .xmm_m128 => .xmmword
+        .rm_v | .rm_32_64 | .rm_def64 | .m_v => inst/memSizeFromBits op_w
+        .m_only => .none
+        _ => .none
+
+private decodeRegForSpec = fun spec: tbl/OpSpec, id: U8, has_rex: Bool, op_w: U16 -> opt reg/Register.
+    match spec.
+        .r8 | .rm8 => reg/gpRegFromId 8 id has_rex
+        .r16 | .rm16 => reg/gpRegFromId 16 id has_rex
+        .r32 | .rm32 => reg/gpRegFromId 32 id has_rex
+        .r64 | .rm64 => reg/gpRegFromId 64 id has_rex
+        .r32_m8 | .r32_m16 => reg/gpRegFromId (if op_w == 64. 64 else 32) id has_rex
+        .r_v | .rm_v | .r_32_64 | .rm_32_64 | .r_def64 | .rm_def64 => reg/gpRegFromId op_w id has_rex
+        .xmm | .xmm_reg | .xmm_m16 | .xmm_m32 | .xmm_m64 | .xmm_m128 => reg/xmmRegFromId id
+        _ => null
+
+private decodeMemOperand = fun
+    bytes: ptr $R slice U8
+    pos_ptr: ptr $Rp USize
+    mrm: bits/ModRm
+    rex_x: Bool
+    rex_b: Bool
+    addr32: Bool
+    seg_byte: U8
+    mem_size: inst/MemSize
+-> /ctrl/Result inst/DecodeError inst/Operand with [/mem/Read R, /mem/ReadWrite Rp].
+    mod_v = U8 mrm.mod
+    rm_v = U8 mrm.rm
+    addr_w : U16 = if addr32. 32 else 64
+    seg_reg = segFromByte seg_byte
+
+    ;; RIP-relative addressing: mod == 0 and rm == 5 (even with REX.B set, rm==5 is still RIP-relative!).
+    when mod_v == 0 and rm_v == 5.
+        when pos_ptr.* + 4 > bytes.len. return .error .truncated
+        disp = /instr/castWrap I32 (readLe32 bytes pos_ptr.*)
+        pos_ptr.* <- pos_ptr.* + 4
+        return .okay inst/Operand{
+            .mem = inst/Mem{
+                .base = .rip
+                .disp = disp
+                .seg = seg_reg
+                .size = mem_size
+                .addr_size_32 = addr32
+            }
+        }
+
+    base_reg : opt reg/Register = local null
+    idx_reg : opt reg/Register = local null
+    scale : U8 = local 1
+    disp : I32 = local 0
+    disp_bytes : USize = local 0
+
+    if rm_v == 4.
+        ;; SIB byte present
+        when pos_ptr.* >= bytes.len. return .error .truncated
+        sib = bits/sibFromU8 bytes[pos_ptr.*]
+        pos_ptr.* <- pos_ptr.* + 1
+        idx_id = U8 sib.index bor (if rex_x. U8 8 else U8 0)
+        when idx_id != 4.
+            scale <- bits/bitsToScale (U8 sib.scale)
+            idx_reg <- reg/gpRegFromId addr_w idx_id true
+
+        base_low = U8 sib.base
+        base_id = base_low bor (if rex_b. U8 8 else U8 0)
+        if mod_v == 0 and base_low == 5.
+            base_reg <- null
+            disp_bytes <- 4
+        else
+            base_reg <- reg/gpRegFromId addr_w base_id true
+            if mod_v == 1. disp_bytes <- 1
+            else when mod_v == 2. disp_bytes <- 4
+    else
+        base_id = rm_v bor (if rex_b. U8 8 else U8 0)
+        base_reg <- reg/gpRegFromId addr_w base_id true
+        if mod_v == 1. disp_bytes <- 1
+        else when mod_v == 2. disp_bytes <- 4
+
+    when disp_bytes == 1.
+        when pos_ptr.* >= bytes.len. return .error .truncated
+        disp <- I32 (/instr/castWrap I8 bytes[pos_ptr.*])
+        pos_ptr.* <- pos_ptr.* + 1
+    when disp_bytes == 4.
+        when pos_ptr.* + 4 > bytes.len. return .error .truncated
+        disp <- /instr/castWrap I32 (readLe32 bytes pos_ptr.*)
+        pos_ptr.* <- pos_ptr.* + 4
+
+    .okay inst/Operand{
+        .mem = inst/Mem{
+            .base = base_reg
+            .index = idx_reg
+            .scale = scale
+            .disp = disp
+            .seg = seg_reg
+            .size = mem_size
+            .addr_size_32 = addr32
+        }
+    }
+
+private decodeImmForSpec = fun
+    spec: tbl/OpSpec
+    op_w: U16
+    bytes: ptr $R slice U8
+    pos_ptr: ptr $Rp USize
+-> /ctrl/Result inst/DecodeError inst/Operand with [/mem/Read R, /mem/ReadWrite Rp].
+    match spec.
+        .imm8 => do
+            when pos_ptr.* >= bytes.len. return .error .truncated
+            v = I64 bytes[pos_ptr.*]
+            pos_ptr.* <- pos_ptr.* + 1
+            .okay inst/Operand{ .imm = v }
+        .imm8s => do
+            when pos_ptr.* >= bytes.len. return .error .truncated
+            v = signExtend8 bytes[pos_ptr.*]
+            pos_ptr.* <- pos_ptr.* + 1
+            .okay inst/Operand{ .imm = v }
+        .imm16 => do
+            when pos_ptr.* + 2 > bytes.len. return .error .truncated
+            v = I64 (readLe16 bytes pos_ptr.*)
+            pos_ptr.* <- pos_ptr.* + 2
+            .okay inst/Operand{ .imm = v }
+        .imm32 => do
+            when pos_ptr.* + 4 > bytes.len. return .error .truncated
+            v = I64 (readLe32 bytes pos_ptr.*)
+            pos_ptr.* <- pos_ptr.* + 4
+            .okay inst/Operand{ .imm = v }
+        .imm32s => do
+            when pos_ptr.* + 4 > bytes.len. return .error .truncated
+            v = signExtend32 (readLe32 bytes pos_ptr.*)
+            pos_ptr.* <- pos_ptr.* + 4
+            .okay inst/Operand{ .imm = v }
+        .imm_v => do
+            if op_w == 16.
+                when pos_ptr.* + 2 > bytes.len. return .error .truncated
+                v = I64 (readLe16 bytes pos_ptr.*)
+                pos_ptr.* <- pos_ptr.* + 2
+                .okay inst/Operand{ .imm = v }
+            else if op_w == 32.
+                when pos_ptr.* + 4 > bytes.len. return .error .truncated
+                v = I64 (readLe32 bytes pos_ptr.*)
+                pos_ptr.* <- pos_ptr.* + 4
+                .okay inst/Operand{ .imm = v }
+            else
+                when pos_ptr.* + 4 > bytes.len. return .error .truncated
+                v = signExtend32 (readLe32 bytes pos_ptr.*)
+                pos_ptr.* <- pos_ptr.* + 4
+                .okay inst/Operand{ .imm = v }
+        .imm64 => do
+            when pos_ptr.* + 8 > bytes.len. return .error .truncated
+            v = /instr/castWrap I64 (readLe64 bytes pos_ptr.*)
+            pos_ptr.* <- pos_ptr.* + 8
+            .okay inst/Operand{ .imm = v }
+        .rel8 => do
+            when pos_ptr.* >= bytes.len. return .error .truncated
+            v = I32 (/instr/castWrap I8 bytes[pos_ptr.*])
+            pos_ptr.* <- pos_ptr.* + 1
+            .okay inst/Operand{ .rel = v }
+        .rel32 => do
+            when pos_ptr.* + 4 > bytes.len. return .error .truncated
+            v = /instr/castWrap I32 (readLe32 bytes pos_ptr.*)
+            pos_ptr.* <- pos_ptr.* + 4
+            .okay inst/Operand{ .rel = v }
+        _ => .error .unknown_opcode
+
+private matchCandidate = fun
+    d: tbl/EncodingDesc
+    map: tbl/OpcodeMap
+    opc: U8
+    is_vex: Bool
+    vex_pp: U8
+    has_66: Bool
+    rep_pfx: U8
+    rex_w: Bool
+    rex_b: Bool
+    has_modrm_byte: Bool
+    modrm_byte: U8
+-> Bool.
+    when d.map != map. return false
+
+    if d.flags band tbl/F_PLUS_RD != 0.
+        when opc band 0xF8 != d.opcode. return false
+    else
+        when opc != d.opcode. return false
+
+    ;; Disambiguate `0x90`: `F3 90` = pause, `90`/`66 90`/`48 90` = nop, `41 90`/`91..97` = xchg.
+    when d.tag == .nop and d.map == .legacy and d.opcode == 0x90.
+        when rex_b or rep_pfx != 0. return false
+    when d.op_en == .xchg_o.
+        when opc band 7 == 0 and not rex_b. return false
+
+    if is_vex.
+        want_pp : U8 = match d.mand.
+            .p66 => 1
+            .pf3 => 2
+            .pf2 => 3
+            _ => 0
+        when vex_pp != want_pp. return false
+    else
+        match d.mand.
+            .pf3 => do
+                when rep_pfx != 0xF3. return false
+            .pf2 => do
+                when rep_pfx != 0xF2. return false
+            .p66 => do
+                when not has_66 or rep_pfx != 0. return false
+            .np => do
+                when rep_pfx != 0. return false
+                ;; Allow `66 90` as canonical 2-byte NOP; otherwise forbid `66`.
+                unless d.tag == .nop and d.map == .legacy and d.opcode == 0x90.
+                    when has_66. return false
+            .none => do
+                when d.map == .m0f or d.map == .m0f38 or d.map == .m0f3a.
+                    when rep_pfx != 0. return false
+
+    match d.size.
+        .w16 => do
+            when not has_66 or rex_w. return false
+        .w0 => do
+            when rex_w. return false
+            when d.mand == .none and has_66. return false
+        .w1 => do
+            when not rex_w. return false
+        _ => ()
+
+    when tbl/descHasModRm d.
+        unless has_modrm_byte. return false
+        if d.flags band tbl/F_EXACT_MODRM != 0.
+            when modrm_byte != d.ext. return false
+        else
+            mrm = bits/modRmFromU8 modrm_byte
+            when d.ext != tbl/EXT_NONE and U8 mrm.reg != d.ext. return false
+            when d.flags band tbl/F_RM_MEM_ONLY != 0 and U8 mrm.mod == 3. return false
+            when d.flags band tbl/F_RM_REG_ONLY != 0 and U8 mrm.mod != 3. return false
+
+    true
+
+private decodeRmOp = fun
+    spec: tbl/OpSpec
+    bytes: ptr $R slice U8
+    pos_ptr: ptr $Rp USize
+    mrm: bits/ModRm
+    rm_id: U8
+    has_rex: Bool
+    op_w: U16
+    rex_x: Bool
+    rex_b: Bool
+    has_addr32: Bool
+    seg_byte: U8
+-> /ctrl/Result inst/DecodeError inst/Operand with [/mem/Read R, /mem/ReadWrite Rp].
+    if U8 mrm.mod == 3.
+        r = decodeRegForSpec spec rm_id has_rex op_w orelse return .error .invalid_modrm
+        .okay inst/Operand{ .reg = r }
+    else
+        msz = memSizeForSpec spec op_w
+        decodeMemOperand bytes pos_ptr mrm rex_x rex_b has_addr32 seg_byte msz
+
+;;; Decodes a single `x86_64` instruction starting at `bytes[0]`.
+public decode = fun bytes: ptr $R slice U8 -> /ctrl/Result inst/DecodeError inst/DecodeResult
+    with [/mem/Read R].
+        when bytes.len == 0. return .error .empty_input
+
+        pos = local USize 0
+        has_lock = local false
+        has_66 = local false
+        has_addr32 = local false
+        rep_pfx = local U8 0
+        seg_byte = local U8 0
+        legacy_pfx_count = local USize 0
+
+        ;; Scan legacy prefixes.
+        :'PfxLoop while pos < bytes.len.
+            when pos >= 15. return .error .too_long
+            b = bytes[pos]
+            if b == 0xF0.
+                has_lock <- true
+                legacy_pfx_count <- legacy_pfx_count + 1
+                pos <- pos + 1
+            else if b == 0xF2 or b == 0xF3.
+                rep_pfx <- b
+                legacy_pfx_count <- legacy_pfx_count + 1
+                pos <- pos + 1
+            else if b == 0x66.
+                has_66 <- true
+                legacy_pfx_count <- legacy_pfx_count + 1
+                pos <- pos + 1
+            else if b == 0x67.
+                has_addr32 <- true
+                legacy_pfx_count <- legacy_pfx_count + 1
+                pos <- pos + 1
+            else if b == 0x26 or b == 0x2E or b == 0x36 or b == 0x3E or b == 0x64 or b == 0x65.
+                seg_byte <- b
+                legacy_pfx_count <- legacy_pfx_count + 1
+                pos <- pos + 1
+            else
+                break :'PfxLoop
+
+        when pos >= bytes.len. return .error .truncated
+
+        has_rex = local false
+        rex_w = local false
+        rex_r = local false
+        rex_x = local false
+        rex_b = local false
+
+        is_vex = local false
+        vex_pp = local U8 0
+        vex_vvvv = local U8 0
+        map = local tbl/OpcodeMap .legacy
+
+        b0 = bytes[pos]
+        if b0 >= 0x40 and b0 <= 0x4F.
+            rx = bits/rexFromU8 b0
+            has_rex <- true
+            rex_w <- U8 rx.w == 1
+            rex_r <- U8 rx.r == 1
+            rex_x <- U8 rx.x == 1
+            rex_b <- U8 rx.b == 1
+            pos <- pos + 1
+        else when b0 == 0xC5 or b0 == 0xC4.
+            when has_lock or has_66 or rep_pfx != 0. return .error .invalid_vex
+            is_vex <- true
+            pos <- pos + 1
+            if b0 == 0xC5.
+                when pos >= bytes.len. return .error .truncated
+                v2 = bits/vex2Byte1FromU8 bytes[pos]
+                pos <- pos + 1
+                when U8 v2.l != 0. return .error .invalid_vex
+                map <- .vex_0f
+                rex_r <- U8 v2.r == 0
+                vex_vvvv <- bnot U8 v2.vvvv band 0xF
+                vex_pp <- U8 v2.pp
+            else
+                when pos + 2 > bytes.len. return .error .truncated
+                v1 = bits/vex3Byte1FromU8 bytes[pos]
+                v2 = bits/vex3Byte2FromU8 bytes[pos + 1]
+                pos <- pos + 2
+                when U8 v2.l != 0. return .error .invalid_vex
+                mm = U8 v1.mmmmm
+                if mm == 1. map <- .vex_0f
+                else if mm == 2. map <- .vex_0f38
+                else if mm == 3. map <- .vex_0f3a
+                else return .error .invalid_vex
+                rex_r <- U8 v1.r == 0
+                rex_x <- U8 v1.x == 0
+                rex_b <- U8 v1.b == 0
+                rex_w <- U8 v2.w == 1
+                vex_vvvv <- bnot U8 v2.vvvv band 0xF
+                vex_pp <- U8 v2.pp
+
+        when pos >= bytes.len. return .error .truncated
+
+        unless is_vex.
+            when bytes[pos] == 0x0F.
+                pos <- pos + 1
+                when pos >= bytes.len. return .error .truncated
+                if bytes[pos] == 0x38.
+                    map <- .m0f38
+                    pos <- pos + 1
+                    when pos >= bytes.len. return .error .truncated
+                else if bytes[pos] == 0x3A.
+                    map <- .m0f3a
+                    pos <- pos + 1
+                    when pos >= bytes.len. return .error .truncated
+                else
+                    map <- .m0f
+
+        opc = bytes[pos]
+        pos <- pos + 1
+
+        has_mrm = pos < bytes.len
+        mrm_peek : U8 = if has_mrm. bytes[pos] else 0
+
+        ;; Locate matching descriptor in the single-source-of-truth table.
+        descs = local tbl/encodings
+        found_idx : opt USize = local null
+        tn = descs.len
+        ti = local USize 0
+        while ti < tn.
+            d = descs[ti]
+            when matchCandidate d map opc is_vex vex_pp has_66 rep_pfx rex_w rex_b has_mrm mrm_peek.
+                found_idx <- ti
+                break
+            ti <- ti + 1
+
+        idx = found_idx orelse do
+            ;; If a valid opcode family was only missing its ModRM byte at EOF, report `.truncated`.
+            when not has_mrm.
+                tj = local USize 0
+                while tj < tn.
+                    dj = descs[tj]
+                    opc_ok = if dj.flags band tbl/F_PLUS_RD != 0. opc band 0xF8 == dj.opcode else opc == dj.opcode
+                    when dj.map == map and opc_ok and tbl/descHasModRm dj.
+                        return .error .truncated
+                    tj <- tj + 1
+            return .error .unknown_opcode
+
+        d = descs[idx]
+        when is_vex and d.op_en == .rm_vex_i and vex_vvvv != 0.
+            return .error .invalid_vex
+
+        op_w = resolveOpWidth d rex_w has_66
+        ix = local inst/Instruction{
+            .tag = d.tag
+            .op_count = tbl/descOpCount d
+        }
+
+        ;; Decode ModRM (+ SIB + disp) when required.
+        mrm_val = local bits/ModRm{}
+        if d.flags band tbl/F_EXACT_MODRM != 0.
+            pos <- pos + 1
+        else when tbl/descHasModRm d.
+            when pos >= bytes.len. return .error .truncated
+            mrm_val <- bits/modRmFromU8 bytes[pos]
+            pos <- pos + 1
+
+        ;; Extract operands per `d.op_en`.
+        reg_id = U8 mrm_val.reg bor (if rex_r. U8 8 else U8 0)
+        rm_id = U8 mrm_val.rm bor (if rex_b. U8 8 else U8 0)
+        plus_id = (opc band 7) bor (if rex_b. U8 8 else U8 0)
+
+        match d.op_en.
+            .zo => ()
+            .o => do
+                r = decodeRegForSpec d.op0 plus_id has_rex op_w orelse return .error .unknown_opcode
+                ix.ops[0] <- inst/Operand{ .reg = r }
+            .oi => do
+                r = decodeRegForSpec d.op0 plus_id has_rex op_w orelse return .error .unknown_opcode
+                ix.ops[0] <- inst/Operand{ .reg = r }
+                match decodeImmForSpec d.op1 op_w bytes @pos.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+            .xchg_o => do
+                r = decodeRegForSpec d.op0 plus_id has_rex op_w orelse return .error .unknown_opcode
+                acc = reg/gpRegFromId op_w 0 false orelse return .error .unknown_opcode
+                ix.ops[0] <- inst/Operand{ .reg = r }
+                ix.ops[1] <- inst/Operand{ .reg = acc }
+            .i_acc => do
+                acc = if d.op0 == .fix_al.
+                    reg/Register .al
+                else
+                    reg/gpRegFromId op_w 0 false orelse return .error .unknown_opcode
+                ix.ops[0] <- inst/Operand{ .reg = acc }
+                match decodeImmForSpec d.op1 op_w bytes @pos.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+            .i0 | .d => do
+                match decodeImmForSpec d.op0 op_w bytes @pos.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+            .ii => do
+                match decodeImmForSpec d.op0 op_w bytes @pos.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                match decodeImmForSpec d.op1 op_w bytes @pos.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+            .mr => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                r1 = decodeRegForSpec d.op1 reg_id has_rex op_w orelse return .error .invalid_modrm
+                ix.ops[1] <- inst/Operand{ .reg = r1 }
+            .rm => do
+                r0 = decodeRegForSpec d.op0 reg_id has_rex op_w orelse return .error .invalid_modrm
+                ix.ops[0] <- inst/Operand{ .reg = r0 }
+                match decodeRmOp d.op1 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+            .mi => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                match decodeImmForSpec d.op1 op_w bytes @pos.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+            .m => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+            .m1 => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                ix.ops[1] <- inst/Operand{ .imm = 1 }
+            .mc => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                ix.ops[1] <- inst/Operand{ .reg = .cl }
+            .rmi => do
+                r0 = decodeRegForSpec d.op0 reg_id has_rex op_w orelse return .error .invalid_modrm
+                ix.ops[0] <- inst/Operand{ .reg = r0 }
+                match decodeRmOp d.op1 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+                match decodeImmForSpec d.op2 op_w bytes @pos.
+                    .okay op2 => ix.ops[2] <- op2
+                    .error e => return .error e
+            .mri => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                r1 = decodeRegForSpec d.op1 reg_id has_rex op_w orelse return .error .invalid_modrm
+                ix.ops[1] <- inst/Operand{ .reg = r1 }
+                match decodeImmForSpec d.op2 op_w bytes @pos.
+                    .okay op2 => ix.ops[2] <- op2
+                    .error e => return .error e
+            .mrc => do
+                match decodeRmOp d.op0 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op0 => ix.ops[0] <- op0
+                    .error e => return .error e
+                r1 = decodeRegForSpec d.op1 reg_id has_rex op_w orelse return .error .invalid_modrm
+                ix.ops[1] <- inst/Operand{ .reg = r1 }
+                ix.ops[2] <- inst/Operand{ .reg = .cl }
+            .rvm => do
+                r0 = decodeRegForSpec d.op0 reg_id true op_w orelse return .error .invalid_modrm
+                r1 = decodeRegForSpec d.op1 vex_vvvv true op_w orelse return .error .invalid_vex
+                ix.ops[0] <- inst/Operand{ .reg = r0 }
+                ix.ops[1] <- inst/Operand{ .reg = r1 }
+                match decodeRmOp d.op2 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op2 => ix.ops[2] <- op2
+                    .error e => return .error e
+            .rmv => do
+                r0 = decodeRegForSpec d.op0 reg_id true op_w orelse return .error .invalid_modrm
+                ix.ops[0] <- inst/Operand{ .reg = r0 }
+                match decodeRmOp d.op1 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+                r2 = decodeRegForSpec d.op2 vex_vvvv true op_w orelse return .error .invalid_vex
+                ix.ops[2] <- inst/Operand{ .reg = r2 }
+            .vm => do
+                r0 = decodeRegForSpec d.op0 vex_vvvv true op_w orelse return .error .invalid_vex
+                ix.ops[0] <- inst/Operand{ .reg = r0 }
+                match decodeRmOp d.op1 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+            .rm_vex_i => do
+                r0 = decodeRegForSpec d.op0 reg_id true op_w orelse return .error .invalid_modrm
+                ix.ops[0] <- inst/Operand{ .reg = r0 }
+                match decodeRmOp d.op1 bytes @pos mrm_val rm_id has_rex op_w rex_x rex_b has_addr32 seg_byte.
+                    .okay op1 => ix.ops[1] <- op1
+                    .error e => return .error e
+                match decodeImmForSpec d.op2 op_w bytes @pos.
+                    .okay op2 => ix.ops[2] <- op2
+                    .error e => return .error e
+
+        when pos > 15. return .error .too_long
+
+        ;; Validate and record architectural prefixes.
+        pfx = local bits/PFX_NONE
+        when has_lock.
+            when d.flags band tbl/F_LOCKABLE == 0. return .error .invalid_prefix
+            unless ix.ops[0] is .mem _. return .error .invalid_prefix
+            pfx <- pfx bor bits/PFX_LOCK
+        when not is_vex and d.mand != .pf3 and d.mand != .pf2 and rep_pfx != 0.
+            if rep_pfx == 0xF3.
+                when d.flags band (tbl/F_REPABLE bor tbl/F_REPNEABLE) == 0.
+                    return .error .invalid_prefix
+                pfx <- pfx bor bits/PFX_REP
+            else when rep_pfx == 0xF2.
+                when d.flags band tbl/F_REPNEABLE == 0.
+                    return .error .invalid_prefix
+                pfx <- pfx bor bits/PFX_REPNE
+        when seg_byte != 0.
+            pfx <- pfx bor segFlagFromByte seg_byte
+        when has_addr32.
+            pfx <- pfx bor bits/PFX_ADDRSIZE
+
+        ix.prefixes <- pfx
+        .okay inst/DecodeResult{ .inst = ix, .len = /instr/castWrap U8 pos }
+
+;;; Stateful streaming `x86_64` disassembler over a byte slice (inspired by `zig-dis-x86_64`).
+public Disassembler = fun R: Region -> Type.
+    newtype struct {
+        ;;; Input machine-code slice.
+        .bytes: ptr R slice U8
+        ;;; Current byte offset within `.bytes`.
+        .pos: USize = 0
+        ;;; Base virtual address corresponding to byte offset `0`.
+        .base_rip: U64 = 0
+    } with
+        ;;; Creates a `Disassembler` starting at offset `0` and virtual address `base_rip`.
+        public init = fun bytes: ptr R slice U8, base_rip: U64 -> Self.
+            Self{ .bytes = bytes, .pos = 0, .base_rip = base_rip }
+
+        ;;; Returns the current byte offset into the stream.
+        public offset = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.pos
+
+        ;;; Returns the number of unread bytes remaining in the stream.
+        public remaining = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.bytes.len - self.pos
+
+        ;;; Decodes the next instruction, advancing the stream on success (returns `null` at EOF).
+        public next = fun self: ptr $Rs Self -> opt (/ctrl/Result inst/DecodeError inst/DecodedItem)
+            with [/mem/ReadWrite Rs, /mem/Read R].
+                when self.pos >= self.bytes.len. return null
+                off = self.pos
+                rem = self.bytes[off ..< self.bytes.len]
+                match decode rem.
+                    .okay dr => do
+                        self.pos <- off + USize dr.len
+                        .okay inst/DecodedItem{
+                            .offset = off
+                            .rip = /instr/addWrap U64 self.base_rip (U64 off)
+                            .inst = dr.inst
+                            .len = dr.len
+                        }
+                    .error e => .error e
+
+;;; Convenience constructor inferring the input slice region `R`.
+public disassembler = fun bytes: ptr $R slice U8, base_rip: U64 -> Disassembler R.
+    (Disassembler R).init bytes base_rip

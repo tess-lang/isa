@@ -1,0 +1,305 @@
+;;; Standalone C11 static/shared library facade (`libaarch64`) with zero dynamic allocations.
+
+reg = ~/aarch64/reg
+bits = ~/aarch64/bits
+inst = ~/aarch64/inst
+tbl = ~/aarch64/table
+enc = ~/aarch64/encode
+dec = ~/aarch64/decode
+fmt = ~/aarch64/format
+
+private lib_version = "0.1.0"
+
+private sliceFromC = fun p: opt ptr 'C buffer U8, len: USize -> ptr 'C slice U8.
+    if p is val ptr_v, len > 0.
+        /unsafe/eraseAction ptr_v[0 ..< len]
+    else
+        /mem/emptySlice 'C U8
+
+private castInstPtr = fun raw: ptr 'C Opaque -> ptr 'C inst/Instruction.
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C inst/Instruction) raw)
+
+private optsFromFlags = fun pc: U64, flags: U32 -> inst/FormatOptions.
+    inst/FormatOptions{
+        .pc = if flags band 2 != 0. pc else null
+        .use_aliases = flags band 1 == 0
+        .uppercase_hex = flags band 4 != 0
+    }
+
+;;; Returns the NUL-terminated library version string.
+public aarch64_version = external "c"/"aarch64_version"
+    fun () -> ptr 'Constant buffer U8.
+        lib_version.ptr
+
+;;; Returns the required byte size for a caller-allocated `aarch64` instruction buffer.
+public aarch64_inst_size = external "c"/"aarch64_inst_size"
+    fun () -> USize.
+        /refl/sizeOf inst/Instruction
+
+;;; Returns the required byte alignment for a caller-allocated `aarch64` instruction buffer.
+public aarch64_inst_align = external "c"/"aarch64_inst_align"
+    fun () -> USize.
+        USize (/refl/alignOf inst/Instruction)
+
+;;; Resets an instruction buffer to `nop`.
+public aarch64_inst_reset = external "c"/"aarch64_inst_reset"
+    fun out_inst: opt ptr 'C Opaque -> () with [/mem/Write 'C].
+        when out_inst is val raw.
+            p = castInstPtr raw
+            p.* <- inst/Instruction{}
+
+;;; Decodes a 32-bit AArch64 instruction word into `out_inst`.
+;;; Returns `0` on success, or a negative error code on failure.
+public aarch64_decode = external "c"/"aarch64_decode"
+    fun word: U32, out_inst: opt ptr 'C Opaque -> I32 with [/mem/Write 'C].
+        raw = out_inst orelse return -100
+        match dec/decode word.
+            .okay ix => do
+                p = castInstPtr raw
+                p.* <- ix
+                0
+            .error e => -(I32 (U8 e))
+
+;;; Decodes 4 little-endian bytes from `bytes[0..len]` into `out_inst`.
+;;; Returns `4` on success, or a negative error code on failure.
+public aarch64_decode_bytes = external "c"/"aarch64_decode_bytes"
+    fun bytes: opt ptr 'C buffer U8, len: USize, out_inst: opt ptr 'C Opaque -> I32
+    with [/mem/ReadWrite 'C].
+        raw = out_inst orelse return -100
+        sl = sliceFromC bytes len
+        match dec/decodeBytes sl.
+            .okay ix => do
+                p = castInstPtr raw
+                p.* <- ix
+                4
+            .error e => -(I32 (U8 e))
+
+;;; Encodes `ix` into a 32-bit word written to `out_word` (`uint32_t*` passed as `void*`).
+;;; Returns `0` on success, or a negative error code on failure.
+public aarch64_encode = external "c"/"aarch64_encode"
+    fun ix_ptr: opt ptr 'C Opaque, out_word: opt ptr 'C Opaque -> I32 with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return -100
+        wp_raw = out_word orelse return -100
+        p = castInstPtr raw
+        match enc/encode (p.*).
+            .okay w => do
+                wp = /unsafe/eraseAction (/refl/bitCast (ptr 'C U32) wp_raw)
+                wp.* <- w
+                0
+            .error e => -(I32 (U8 e))
+
+;;; Encodes `ix` into 4 little-endian bytes inside `out_buf[0..out_cap]`.
+;;; Returns `4` on success, or a negative error code on failure.
+public aarch64_encode_bytes = external "c"/"aarch64_encode_bytes"
+    fun ix_ptr: opt ptr 'C Opaque, out_buf: opt ptr 'C buffer U8, out_cap: USize -> I32
+    with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return -100
+        p = castInstPtr raw
+        dst = sliceFromC out_buf out_cap
+        match enc/encodeBytes dst (p.*).
+            .okay n => I32 n
+            .error e => -(I32 (U8 e))
+
+;;; Formats `ix` into NUL-terminated ARM UAL text inside `out_buf[0..out_cap]`.
+;;; `flags`: bit 0 = disable aliases, bit 1 = resolve PC-relative targets with `pc`, bit 2 = uppercase hex.
+public aarch64_format = external "c"/"aarch64_format"
+    fun
+        ix_ptr: opt ptr 'C Opaque
+        pc: U64
+        flags: U32
+        out_buf: opt ptr 'C buffer U8
+        out_cap: USize
+    -> I32 with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return -100
+        p = castInstPtr raw
+        opts = optsFromFlags pc flags
+        when out_buf is null or out_cap == 0. return 0
+        dst = sliceFromC out_buf out_cap
+        cap_text = out_cap - 1
+        written = fmt/formatToSlice dst[0 ..< cap_text] (p.*) opts
+        dst[written] <- 0
+        /instr/castWrap I32 written
+
+;;; Decodes and formats a 32-bit AArch64 instruction word in one call.
+;;; Returns formatted text length (`>= 0`) on success, or a negative error code on decode failure.
+public aarch64_disasm_word = external "c"/"aarch64_disasm_word"
+    fun
+        word: U32
+        pc: U64
+        flags: U32
+        out_buf: opt ptr 'C buffer U8
+        out_cap: USize
+    -> I32 with [/mem/ReadWrite 'C].
+        match dec/decode word.
+            .error e => -(I32 (U8 e))
+            .okay ix => do
+                opts = optsFromFlags pc flags
+                when out_buf is null or out_cap == 0. return 0
+                dst = sliceFromC out_buf out_cap
+                cap_text = out_cap - 1
+                written = fmt/formatToSlice dst[0 ..< cap_text] ix opts
+                dst[written] <- 0
+                /instr/castWrap I32 written
+
+;;; Returns the NUL-terminated base mnemonic for `op`.
+public aarch64_op_name = external "c"/"aarch64_op_name"
+    fun op: U16 -> ptr 'Constant buffer U8.
+        if inst/opFromRaw op is val o. (tbl/opName o).ptr else "invalid".ptr
+
+;;; Returns the NUL-terminated register name for `reg_id`.
+public aarch64_reg_name = external "c"/"aarch64_reg_name"
+    fun reg_id: U16 -> ptr 'Constant buffer U8.
+        if reg/regFromRaw reg_id is val r. (reg/regName r).ptr else "invalid".ptr
+
+public aarch64_inst_op = external "c"/"aarch64_inst_op"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        inst/opToRaw p.op
+
+public aarch64_inst_set_op = external "c"/"aarch64_inst_set_op"
+    fun ix_ptr: opt ptr 'C Opaque, op: U16 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        o = inst/opFromRaw op orelse return false
+        p = castInstPtr raw
+        p.op <- o
+        true
+
+public aarch64_inst_rd = external "c"/"aarch64_inst_rd"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        reg/regToRaw p.rd
+
+public aarch64_inst_set_rd = external "c"/"aarch64_inst_set_rd"
+    fun ix_ptr: opt ptr 'C Opaque, r: U16 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        rv = reg/regFromRaw r orelse return false
+        p = castInstPtr raw
+        p.rd <- rv
+        true
+
+public aarch64_inst_rn = external "c"/"aarch64_inst_rn"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        reg/regToRaw p.rn
+
+public aarch64_inst_set_rn = external "c"/"aarch64_inst_set_rn"
+    fun ix_ptr: opt ptr 'C Opaque, r: U16 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        rv = reg/regFromRaw r orelse return false
+        p = castInstPtr raw
+        p.rn <- rv
+        true
+
+public aarch64_inst_rm = external "c"/"aarch64_inst_rm"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        reg/regToRaw p.rm
+
+public aarch64_inst_set_rm = external "c"/"aarch64_inst_set_rm"
+    fun ix_ptr: opt ptr 'C Opaque, r: U16 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        rv = reg/regFromRaw r orelse return false
+        p = castInstPtr raw
+        p.rm <- rv
+        true
+
+public aarch64_inst_ra = external "c"/"aarch64_inst_ra"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        reg/regToRaw p.ra
+
+public aarch64_inst_set_ra = external "c"/"aarch64_inst_set_ra"
+    fun ix_ptr: opt ptr 'C Opaque, r: U16 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        rv = reg/regFromRaw r orelse return false
+        p = castInstPtr raw
+        p.ra <- rv
+        true
+
+public aarch64_inst_imm = external "c"/"aarch64_inst_imm"
+    fun ix_ptr: opt ptr 'C Opaque -> I64 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        p.imm
+
+public aarch64_inst_set_imm = external "c"/"aarch64_inst_set_imm"
+    fun ix_ptr: opt ptr 'C Opaque, v: I64 -> () with [/mem/ReadWrite 'C].
+        when ix_ptr is val raw.
+            p = castInstPtr raw
+            p.imm <- v
+
+public aarch64_inst_imm2 = external "c"/"aarch64_inst_imm2"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        p.imm2
+
+public aarch64_inst_set_imm2 = external "c"/"aarch64_inst_set_imm2"
+    fun ix_ptr: opt ptr 'C Opaque, v: U16 -> () with [/mem/ReadWrite 'C].
+        when ix_ptr is val raw.
+            p = castInstPtr raw
+            p.imm2 <- v
+
+public aarch64_inst_cond = external "c"/"aarch64_inst_cond"
+    fun ix_ptr: opt ptr 'C Opaque -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 14
+        p = castInstPtr raw
+        U8 p.cond
+
+public aarch64_inst_set_cond = external "c"/"aarch64_inst_set_cond"
+    fun ix_ptr: opt ptr 'C Opaque, c: U8 -> () with [/mem/ReadWrite 'C].
+        when ix_ptr is val raw.
+            p = castInstPtr raw
+            p.cond <- inst/condFromU8 c
+
+public aarch64_inst_addr_mode = external "c"/"aarch64_inst_addr_mode"
+    fun ix_ptr: opt ptr 'C Opaque -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        U8 p.addr_mode
+
+public aarch64_inst_set_addr_mode = external "c"/"aarch64_inst_set_addr_mode"
+    fun ix_ptr: opt ptr 'C Opaque, mode: U8 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        when mode > 6. return false
+        p = castInstPtr raw
+        p.addr_mode <- /unsafe/eraseAction (/refl/bitCast inst/AddrMode mode)
+        true
+
+public aarch64_inst_arr = external "c"/"aarch64_inst_arr"
+    fun ix_ptr: opt ptr 'C Opaque -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        U8 p.arr
+
+public aarch64_inst_set_arr = external "c"/"aarch64_inst_set_arr"
+    fun ix_ptr: opt ptr 'C Opaque, arr: U8 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        when arr > 8. return false
+        p = castInstPtr raw
+        p.arr <- /unsafe/eraseAction (/refl/bitCast reg/Arrangement arr)
+        true
+
+;;; Encodes a logical bitmask immediate into packed `(n<<12)|(immr<<6)|imms` written to `out_packed` (`uint32_t*`).
+public aarch64_encode_bitmask_imm = external "c"/"aarch64_encode_bitmask_imm"
+    fun v: U64, is_64: Bool, out_packed: opt ptr 'C Opaque -> Bool with [/mem/Write 'C].
+        out_raw = out_packed orelse return false
+        bm = bits/encodeBitmaskImm v is_64 orelse return false
+        packed = (U32 bm.n bshl 12) bor (U32 bm.immr bshl 6) bor U32 bm.imms
+        p = /unsafe/eraseAction (/refl/bitCast (ptr 'C U32) out_raw)
+        p.* <- packed
+        true
+
+;;; Decodes a logical bitmask `(n, immr, imms)` into `out_val` (`uint64_t*`).
+public aarch64_decode_bitmask_imm = external "c"/"aarch64_decode_bitmask_imm"
+    fun n: U8, immr: U8, imms: U8, is_64: Bool, out_val: opt ptr 'C Opaque -> Bool with [/mem/Write 'C].
+        out_raw = out_val orelse return false
+        v = bits/decodeBitmaskImm n immr imms is_64 orelse return false
+        p = /unsafe/eraseAction (/refl/bitCast (ptr 'C U64) out_raw)
+        p.* <- v
+        true

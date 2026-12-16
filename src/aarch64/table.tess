@@ -1,0 +1,540 @@
+;;; Single-source-of-truth AArch64 (ARMv8-A A64) encoding/decoding table and mnemonic names.
+
+inst = ~/aarch64/inst
+
+;;; Instruction bit-layout format class shared by `encode` and `decode`.
+public FormatClass = enum [/attr/backing U8] {
+    .fixed_word = 0
+    .pc_rel = 1
+    .add_sub_imm = 2
+    .logical_imm = 3
+    .move_wide = 4
+    .bitfield = 5
+    .extract = 6
+    .branch_imm = 7
+    .cond_branch = 8
+    .cmp_branch = 9
+    .test_branch = 10
+    .branch_reg = 11
+    .exception = 12
+    .udf = 13
+    .bti = 14
+    .barrier = 15
+    .sys_reg = 16
+    .ldr_lit = 17
+    .ldst_pair = 18
+    .ldst_uimm = 19
+    .ldst_imm9 = 20
+    .ldst_reg = 21
+    .ldst_excl = 22
+    .atomic_cas = 23
+    .atomic_lse = 24
+    .logical_reg = 25
+    .add_sub_reg = 26
+    .add_sub_ext = 27
+    .add_sub_carry = 28
+    .cond_cmp = 29
+    .cond_sel = 30
+    .dp_1src = 31
+    .dp_2src = 32
+    .dp_3src = 33
+    .fp_1src = 34
+    .fp_cvt = 35
+    .fp_2src = 36
+    .fp_3src = 37
+    .fp_cmp = 38
+    .fp_ccmp = 39
+    .fp_csel = 40
+    .fp_imm = 41
+    .fp_int = 42
+    .simd_3same = 43
+    .simd_3same_bit = 44
+    .simd_3same_fp = 45
+    .simd_2misc = 46
+    .simd_2misc_fp = 47
+    .simd_2misc_byte = 48
+    .simd_across = 49
+    .simd_perm = 50
+    .simd_ext = 51
+    .simd_copy = 52
+}
+
+;;; Declarative single-source-of-truth specification for an A64 instruction encoding.
+public EncodingSpec = struct {
+    .op: inst/Op = .nop
+    .mask: U32 = 0
+    .bits: U32 = 0
+    .class: FormatClass = .fixed_word
+    ;;; Class-specific sub-mode metadata (e.g. byte width log2, FP/GP flag, pair mode, signedness).
+    .aux: U8 = 0
+}
+
+private mk = fun op: inst/Op, mask: U32, bits: U32, class: FormatClass, aux: U8 -> EncodingSpec.
+    EncodingSpec{ .op = op, .mask = mask, .bits = bits, .class = class, .aux = aux }
+
+;;; Base mnemonic names indexed by `Op` (`0..309`).
+public op_names : array 310 (ptr 'Constant slice U8) = [
+    ;; Data processing - Immediate (0..16)
+    "adr", "adrp", "add", "adds", "sub", "subs", "and", "orr"
+    "eor", "ands", "movn", "movz", "movk", "sbfm", "bfm", "ubfm", "extr"
+    ;; Branches, exceptions & system (17..46)
+    "b", "bl", "b.", "cbz", "cbnz", "tbz", "tbnz", "br"
+    "blr", "ret", "svc", "hvc", "smc", "brk", "hlt", "udf"
+    "nop", "yield", "wfe", "wfi", "sev", "sevl", "csdb", "bti"
+    "clrex", "dsb", "dmb", "isb", "mrs", "msr"
+    ;; Loads & stores (47..80)
+    "ldr", "ldrsw", "ldr", "stp", "ldp", "ldpsw", "stnp", "ldnp"
+    "stp", "ldp", "stnp", "ldnp", "strb", "ldrb", "ldrsb", "strh"
+    "ldrh", "ldrsh", "str", "ldr", "ldrsw", "sturb", "ldurb", "ldursb"
+    "sturh", "ldurh", "ldursh", "stur", "ldur", "ldursw", "str", "ldr"
+    "stur", "ldur"
+    ;; Exclusives & ordered (81..102)
+    "stxrb", "ldxrb", "stxrh", "ldxrh", "stxr", "ldxr", "stlxrb", "ldaxrb"
+    "stlxrh", "ldaxrh", "stlxr", "ldaxr", "stxp", "ldxp", "stlxp", "ldaxp"
+    "stlrb", "ldarb", "stlrh", "ldarh", "stlr", "ldar"
+    ;; ARMv8.1 LSE Atomics (103..150)
+    "cas", "casa", "casl", "casal", "casb", "casab", "caslb", "casalb"
+    "cash", "casah", "caslh", "casalh", "swp", "swpa", "swpl", "swpal"
+    "ldadd", "ldadda", "ldaddl", "ldaddal", "ldclr", "ldclra", "ldclrl", "ldclral"
+    "ldeor", "ldeora", "ldeorl", "ldeoral", "ldset", "ldseta", "ldsetl", "ldsetal"
+    "ldsmax", "ldsmaxa", "ldsmaxl", "ldsmaxal", "ldsmin", "ldsmina", "ldsminl", "ldsminal"
+    "ldumax", "ldumaxa", "ldumaxl", "ldumaxal", "ldumin", "ldumina", "lduminl", "lduminal"
+    ;; Data processing - Register (151..206)
+    "and", "bic", "orr", "orn", "eor", "eon", "ands", "bics"
+    "add", "adds", "sub", "subs", "add", "adds", "sub", "subs"
+    "adc", "adcs", "sbc", "sbcs", "ccmn", "ccmp", "ccmn", "ccmp"
+    "csel", "csinc", "csinv", "csneg", "rbit", "rev16", "rev32", "rev"
+    "clz", "cls", "udiv", "sdiv", "lsl", "lsr", "asr", "ror"
+    "crc32b", "crc32h", "crc32w", "crc32x", "crc32cb", "crc32ch", "crc32cw", "crc32cx"
+    "madd", "msub", "smaddl", "smsubl", "smulh", "umaddl", "umsubl", "umulh"
+    ;; Scalar Floating-Point (207..252)
+    "fmov", "fmov", "fmov", "fmov", "fabs", "fneg", "fsqrt", "fcvt"
+    "frintn", "frintp", "frintm", "frintz", "frinta", "frintx", "frinti", "fadd"
+    "fsub", "fmul", "fdiv", "fmax", "fmin", "fmaxnm", "fminnm", "fmadd"
+    "fmsub", "fnmadd", "fnmsub", "fcmp", "fcmpe", "fcmp", "fcmpe", "fccmp"
+    "fccmpe", "fcsel", "scvtf", "ucvtf", "fcvtzs", "fcvtzu", "fcvtas", "fcvtau"
+    "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtns", "fcvtnu"
+    ;; AdvSIMD / NEON Vector (253..309)
+    "dup", "umov", "smov", "ins", "add", "sub", "mul", "mla"
+    "mls", "and", "orr", "eor", "bic", "bsl", "bit", "bif"
+    "not", "neg", "abs", "cmeq", "cmgt", "cmge", "cmhi", "cmhs"
+    "cmtst", "fadd", "fsub", "fmul", "fdiv", "fmla", "fmls", "fsqrt"
+    "fabs", "fneg", "fmin", "fmax", "fcmeq", "fcmgt", "fcmge", "scvtf"
+    "ucvtf", "fcvtzs", "fcvtzu", "cnt", "addv", "smaxv", "sminv", "umaxv"
+    "uminv", "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "ext", "tbl"
+]
+
+;;; Returns the canonical ARM UAL base mnemonic for `op`.
+public opName = fun op: inst/Op -> ptr 'Constant slice U8.
+    idx = USize (U16 op)
+    if idx < inst/op_count. op_names[idx] else "invalid"
+
+;;; Auxiliary metadata flags for `FormatClass` dispatch:
+;;; - `.add_sub_imm` / `.logical_imm`: bit 0 = Rd allows SP, bit 1 = Rn allows SP
+;;; - `.ldst_uimm` / `.ldst_imm9` / `.ldst_reg`: bits 0..1 = log2(access bytes) (0=B,1=H,2=W/S,3=X/D,4=Q), bit 3 = FP, bit 4 = signed load, bit 5 = load
+;;; - `.ldst_pair`: bit 0 = FP, bit 1 = load, bit 2 = non-temporal, bit 3 = ldpsw
+;;; - `.ldst_excl`: bits 0..1 = size (0=B,1=H,2/3=W/X), bit 2 = load, bit 3 = pair, bit 4 = ordered-only (ldar/stlr)
+;;; - `.fp_int`: 0 = gp->fp, 1 = fp->gp, 2 = int->fp (scvtf/ucvtf), 3 = fp->int (fcvt*)
+;;; - `.simd_copy`: 0 = dup_gen, 1 = umov, 2 = smov, 3 = ins_gen
+public specs = [
+    ;; Permanently undefined (UDF)
+    mk .udf 0xFFFF0000 0x00000000 .udf 0
+
+    ;; Fixed system hints & BTI & barriers (ordered before generic system patterns)
+    mk .nop 0xFFFFFFFF 0xD503201F .fixed_word 0
+    mk .yield 0xFFFFFFFF 0xD503203F .fixed_word 0
+    mk .wfe 0xFFFFFFFF 0xD503205F .fixed_word 0
+    mk .wfi 0xFFFFFFFF 0xD503207F .fixed_word 0
+    mk .sev 0xFFFFFFFF 0xD503209F .fixed_word 0
+    mk .sevl 0xFFFFFFFF 0xD50320BF .fixed_word 0
+    mk .csdb 0xFFFFFFFF 0xD503229F .fixed_word 0
+    mk .bti 0xFFFFFF3F 0xD503241F .bti 0
+    mk .clrex 0xFFFFF0FF 0xD503305F .barrier 1
+    mk .dsb 0xFFFFF0FF 0xD503309F .barrier 0
+    mk .dmb 0xFFFFF0FF 0xD50330BF .barrier 0
+    mk .isb 0xFFFFF0FF 0xD50330DF .barrier 1
+    mk .mrs 0xFFF00000 0xD5300000 .sys_reg 1
+    mk .msr 0xFFF00000 0xD5100000 .sys_reg 0
+
+    ;; Data processing - Immediate
+    mk .adr 0x9F000000 0x10000000 .pc_rel 0
+    mk .adrp 0x9F000000 0x90000000 .pc_rel 1
+    mk .add_imm 0x7F800000 0x11000000 .add_sub_imm 3
+    mk .adds_imm 0x7F800000 0x31000000 .add_sub_imm 2
+    mk .sub_imm 0x7F800000 0x51000000 .add_sub_imm 3
+    mk .subs_imm 0x7F800000 0x71000000 .add_sub_imm 2
+    mk .and_imm 0x7F800000 0x12000000 .logical_imm 1
+    mk .orr_imm 0x7F800000 0x32000000 .logical_imm 1
+    mk .eor_imm 0x7F800000 0x52000000 .logical_imm 1
+    mk .ands_imm 0x7F800000 0x72000000 .logical_imm 0
+    mk .movn 0x7F800000 0x12800000 .move_wide 0
+    mk .movz 0x7F800000 0x52800000 .move_wide 0
+    mk .movk 0x7F800000 0x72800000 .move_wide 0
+    mk .sbfm 0x7F800000 0x13000000 .bitfield 0
+    mk .bfm 0x7F800000 0x33000000 .bitfield 0
+    mk .ubfm 0x7F800000 0x53000000 .bitfield 0
+    mk .extr 0x7FA00000 0x13800000 .extract 0
+
+    ;; Branches & exceptions
+    mk .b 0xFC000000 0x14000000 .branch_imm 0
+    mk .bl 0xFC000000 0x94000000 .branch_imm 0
+    mk .b_cond 0xFF000010 0x54000000 .cond_branch 0
+    mk .cbz 0x7F000000 0x34000000 .cmp_branch 0
+    mk .cbnz 0x7F000000 0x35000000 .cmp_branch 0
+    mk .tbz 0x7F000000 0x36000000 .test_branch 0
+    mk .tbnz 0x7F000000 0x37000000 .test_branch 0
+    mk .br 0xFFFFFC1F 0xD61F0000 .branch_reg 0
+    mk .blr 0xFFFFFC1F 0xD63F0000 .branch_reg 0
+    mk .ret 0xFFFFFC1F 0xD65F0000 .branch_reg 0
+    mk .svc 0xFFE0001F 0xD4000001 .exception 0
+    mk .hvc 0xFFE0001F 0xD4000002 .exception 0
+    mk .smc 0xFFE0001F 0xD4000003 .exception 0
+    mk .brk 0xFFE0001F 0xD4200000 .exception 0
+    mk .hlt 0xFFE0001F 0xD4400000 .exception 0
+
+    ;; Loads - PC-relative literal
+    mk .ldr_lit 0xBF000000 0x18000000 .ldr_lit 0
+    mk .ldrsw_lit 0xFF000000 0x98000000 .ldr_lit 1
+    mk .ldr_fp_lit 0x3F000000 0x1C000000 .ldr_lit 2
+
+    ;; Load/Store pair (non-temporal, post, signed-offset, pre)
+    mk .stnp 0x7FC00000 0x28000000 .ldst_pair 4
+    mk .ldnp 0x7FC00000 0x28400000 .ldst_pair 6
+    mk .stp 0x7E400000 0x28000000 .ldst_pair 0
+    mk .ldp 0x7E400000 0x28400000 .ldst_pair 2
+    mk .ldpsw 0xFE400000 0x68400000 .ldst_pair 10
+    mk .stnp_fp 0x3FC00000 0x2C000000 .ldst_pair 5
+    mk .ldnp_fp 0x3FC00000 0x2C400000 .ldst_pair 7
+    mk .stp_fp 0x3E400000 0x2C000000 .ldst_pair 1
+    mk .ldp_fp 0x3E400000 0x2C400000 .ldst_pair 3
+
+    ;; Load/Store single GP — unsigned scaled offset (imm12)
+    mk .strb 0xFFC00000 0x39000000 .ldst_uimm 0
+    mk .ldrb 0xFFC00000 0x39400000 .ldst_uimm 32
+    mk .ldrsb 0xFF800000 0x39800000 .ldst_uimm 48
+    mk .strh 0xFFC00000 0x79000000 .ldst_uimm 1
+    mk .ldrh 0xFFC00000 0x79400000 .ldst_uimm 33
+    mk .ldrsh 0xFF800000 0x79800000 .ldst_uimm 49
+    mk .str 0xBFC00000 0xB9000000 .ldst_uimm 2
+    mk .ldr 0xBFC00000 0xB9400000 .ldst_uimm 34
+    mk .ldrsw 0xFFC00000 0xB9800000 .ldst_uimm 50
+
+    ;; Load/Store single GP — pre/post 9-bit signed offset (bits[11:10] = 01 post or 11 pre)
+    mk .strb 0xFFE00400 0x38000400 .ldst_imm9 0
+    mk .ldrb 0xFFE00400 0x38400400 .ldst_imm9 32
+    mk .ldrsb 0xFFA00400 0x38800400 .ldst_imm9 48
+    mk .strh 0xFFE00400 0x78000400 .ldst_imm9 1
+    mk .ldrh 0xFFE00400 0x78400400 .ldst_imm9 33
+    mk .ldrsh 0xFFA00400 0x78800400 .ldst_imm9 49
+    mk .str 0xBFE00400 0xB8000400 .ldst_imm9 2
+    mk .ldr 0xBFE00400 0xB8400400 .ldst_imm9 34
+    mk .ldrsw 0xFFE00400 0xB8800400 .ldst_imm9 50
+
+    ;; Load/Store single GP — unscaled 9-bit signed offset (STUR/LDUR, bits[11:10] = 00)
+    mk .sturb 0xFFE00C00 0x38000000 .ldst_imm9 64
+    mk .ldurb 0xFFE00C00 0x38400000 .ldst_imm9 96
+    mk .ldursb 0xFFA00C00 0x38800000 .ldst_imm9 112
+    mk .sturh 0xFFE00C00 0x78000000 .ldst_imm9 65
+    mk .ldurh 0xFFE00C00 0x78400000 .ldst_imm9 97
+    mk .ldursh 0xFFA00C00 0x78800000 .ldst_imm9 113
+    mk .stur 0xBFE00C00 0xB8000000 .ldst_imm9 66
+    mk .ldur 0xBFE00C00 0xB8400000 .ldst_imm9 98
+    mk .ldursw 0xFFE00C00 0xB8800000 .ldst_imm9 114
+
+    ;; Load/Store single GP — register offset
+    mk .strb 0xFFE00C00 0x38200800 .ldst_reg 0
+    mk .ldrb 0xFFE00C00 0x38600800 .ldst_reg 32
+    mk .ldrsb 0xFFA00C00 0x38A00800 .ldst_reg 48
+    mk .strh 0xFFE00C00 0x78200800 .ldst_reg 1
+    mk .ldrh 0xFFE00C00 0x78600800 .ldst_reg 33
+    mk .ldrsh 0xFFA00C00 0x78A00800 .ldst_reg 49
+    mk .str 0xBFE00C00 0xB8200800 .ldst_reg 2
+    mk .ldr 0xBFE00C00 0xB8600800 .ldst_reg 34
+    mk .ldrsw 0xFFE00C00 0xB8A00800 .ldst_reg 50
+
+    ;; Load/Store single FP (B/H/S/D/Q): uoff, pre/post, unscaled, reg-offset
+    mk .str_fp 0x3F400000 0x3D000000 .ldst_uimm 8
+    mk .ldr_fp 0x3F400000 0x3D400000 .ldst_uimm 40
+    mk .str_fp 0x3F600400 0x3C000400 .ldst_imm9 8
+    mk .ldr_fp 0x3F600400 0x3C400400 .ldst_imm9 40
+    mk .stur_fp 0x3F600C00 0x3C000000 .ldst_imm9 72
+    mk .ldur_fp 0x3F600C00 0x3C400000 .ldst_imm9 104
+    mk .str_fp 0x3F600C00 0x3C200800 .ldst_reg 8
+    mk .ldr_fp 0x3F600C00 0x3C600800 .ldst_reg 40
+
+    ;; Exclusives (LL/SC) & acquire/release loads/stores
+    mk .stxrb 0xFFE0FC00 0x08007C00 .ldst_excl 0
+    mk .stlxrb 0xFFE0FC00 0x0800FC00 .ldst_excl 0
+    mk .ldxrb 0xFFFFFC00 0x085F7C00 .ldst_excl 4
+    mk .ldaxrb 0xFFFFFC00 0x085FFC00 .ldst_excl 4
+    mk .stlrb 0xFFFFFC00 0x089FFC00 .ldst_excl 16
+    mk .ldarb 0xFFFFFC00 0x08DFFC00 .ldst_excl 20
+    mk .stxrh 0xFFE0FC00 0x48007C00 .ldst_excl 1
+    mk .stlxrh 0xFFE0FC00 0x4800FC00 .ldst_excl 1
+    mk .ldxrh 0xFFFFFC00 0x485F7C00 .ldst_excl 5
+    mk .ldaxrh 0xFFFFFC00 0x485FFC00 .ldst_excl 5
+    mk .stlrh 0xFFFFFC00 0x489FFC00 .ldst_excl 17
+    mk .ldarh 0xFFFFFC00 0x48DFFC00 .ldst_excl 21
+    mk .stxr 0xBFE0FC00 0x88007C00 .ldst_excl 2
+    mk .stlxr 0xBFE0FC00 0x8800FC00 .ldst_excl 2
+    mk .ldxr 0xBFFFFC00 0x885F7C00 .ldst_excl 6
+    mk .ldaxr 0xBFFFFC00 0x885FFC00 .ldst_excl 6
+    mk .stxp 0xBFE08000 0x88200000 .ldst_excl 10
+    mk .stlxp 0xBFE08000 0x88208000 .ldst_excl 10
+    mk .ldxp 0xBFFF8000 0x887F0000 .ldst_excl 14
+    mk .ldaxp 0xBFFF8000 0x887F8000 .ldst_excl 14
+    mk .stlr 0xBFFFFC00 0x889FFC00 .ldst_excl 18
+    mk .ldar 0xBFFFFC00 0x88DFFC00 .ldst_excl 22
+
+    ;; ARMv8.1 LSE Atomics — CAS / CASB / CASH
+    mk .casb 0xFFE0FC00 0x08A07C00 .atomic_cas 0
+    mk .caslb 0xFFE0FC00 0x08A0FC00 .atomic_cas 0
+    mk .casab 0xFFE0FC00 0x08E07C00 .atomic_cas 0
+    mk .casalb 0xFFE0FC00 0x08E0FC00 .atomic_cas 0
+    mk .cash 0xFFE0FC00 0x48A07C00 .atomic_cas 1
+    mk .caslh 0xFFE0FC00 0x48A0FC00 .atomic_cas 1
+    mk .casah 0xFFE0FC00 0x48E07C00 .atomic_cas 1
+    mk .casalh 0xFFE0FC00 0x48E0FC00 .atomic_cas 1
+    mk .cas 0xBFE0FC00 0x88A07C00 .atomic_cas 2
+    mk .casl 0xBFE0FC00 0x88A0FC00 .atomic_cas 2
+    mk .casa 0xBFE0FC00 0x88E07C00 .atomic_cas 2
+    mk .casal 0xBFE0FC00 0x88E0FC00 .atomic_cas 2
+
+    ;; ARMv8.1 LSE Atomics — SWP / LDADD / LDCLR / LDEOR / LDSET / LDSMAX / LDSMIN / LDUMAX / LDUMIN (32/64-bit)
+    mk .swp 0xBFE0FC00 0xB8208000 .atomic_lse 0
+    mk .swpl 0xBFE0FC00 0xB8608000 .atomic_lse 0
+    mk .swpa 0xBFE0FC00 0xB8A08000 .atomic_lse 0
+    mk .swpal 0xBFE0FC00 0xB8E08000 .atomic_lse 0
+    mk .ldadd 0xBFE0FC00 0xB8200000 .atomic_lse 0
+    mk .ldaddl 0xBFE0FC00 0xB8600000 .atomic_lse 0
+    mk .ldadda 0xBFE0FC00 0xB8A00000 .atomic_lse 0
+    mk .ldaddal 0xBFE0FC00 0xB8E00000 .atomic_lse 0
+    mk .ldclr 0xBFE0FC00 0xB8201000 .atomic_lse 0
+    mk .ldclrl 0xBFE0FC00 0xB8601000 .atomic_lse 0
+    mk .ldclra 0xBFE0FC00 0xB8A01000 .atomic_lse 0
+    mk .ldclral 0xBFE0FC00 0xB8E01000 .atomic_lse 0
+    mk .ldeor 0xBFE0FC00 0xB8202000 .atomic_lse 0
+    mk .ldeorl 0xBFE0FC00 0xB8602000 .atomic_lse 0
+    mk .ldeora 0xBFE0FC00 0xB8A02000 .atomic_lse 0
+    mk .ldeoral 0xBFE0FC00 0xB8E02000 .atomic_lse 0
+    mk .ldset 0xBFE0FC00 0xB8203000 .atomic_lse 0
+    mk .ldsetl 0xBFE0FC00 0xB8603000 .atomic_lse 0
+    mk .ldseta 0xBFE0FC00 0xB8A03000 .atomic_lse 0
+    mk .ldsetal 0xBFE0FC00 0xB8E03000 .atomic_lse 0
+    mk .ldsmax 0xBFE0FC00 0xB8204000 .atomic_lse 0
+    mk .ldsmaxl 0xBFE0FC00 0xB8604000 .atomic_lse 0
+    mk .ldsmaxa 0xBFE0FC00 0xB8A04000 .atomic_lse 0
+    mk .ldsmaxal 0xBFE0FC00 0xB8E04000 .atomic_lse 0
+    mk .ldsmin 0xBFE0FC00 0xB8205000 .atomic_lse 0
+    mk .ldsminl 0xBFE0FC00 0xB8605000 .atomic_lse 0
+    mk .ldsmina 0xBFE0FC00 0xB8A05000 .atomic_lse 0
+    mk .ldsminal 0xBFE0FC00 0xB8E05000 .atomic_lse 0
+    mk .ldumax 0xBFE0FC00 0xB8206000 .atomic_lse 0
+    mk .ldumaxl 0xBFE0FC00 0xB8606000 .atomic_lse 0
+    mk .ldumaxa 0xBFE0FC00 0xB8A06000 .atomic_lse 0
+    mk .ldumaxal 0xBFE0FC00 0xB8E06000 .atomic_lse 0
+    mk .ldumin 0xBFE0FC00 0xB8207000 .atomic_lse 0
+    mk .lduminl 0xBFE0FC00 0xB8607000 .atomic_lse 0
+    mk .ldumina 0xBFE0FC00 0xB8A07000 .atomic_lse 0
+    mk .lduminal 0xBFE0FC00 0xB8E07000 .atomic_lse 0
+
+    ;; Data processing - Register (logical, add/sub shifted & extended, carry, cond cmp/sel, 1/2/3-src)
+    mk .and_reg 0x7F200000 0x0A000000 .logical_reg 0
+    mk .bic_reg 0x7F200000 0x0A200000 .logical_reg 0
+    mk .orr_reg 0x7F200000 0x2A000000 .logical_reg 0
+    mk .orn_reg 0x7F200000 0x2A200000 .logical_reg 0
+    mk .eor_reg 0x7F200000 0x4A000000 .logical_reg 0
+    mk .eon_reg 0x7F200000 0x4A200000 .logical_reg 0
+    mk .ands_reg 0x7F200000 0x6A000000 .logical_reg 0
+    mk .bics_reg 0x7F200000 0x6A200000 .logical_reg 0
+
+    mk .add_reg 0x7F200000 0x0B000000 .add_sub_reg 0
+    mk .adds_reg 0x7F200000 0x2B000000 .add_sub_reg 0
+    mk .sub_reg 0x7F200000 0x4B000000 .add_sub_reg 0
+    mk .subs_reg 0x7F200000 0x6B000000 .add_sub_reg 0
+
+    mk .add_ext 0x7FE00000 0x0B200000 .add_sub_ext 3
+    mk .adds_ext 0x7FE00000 0x2B200000 .add_sub_ext 2
+    mk .sub_ext 0x7FE00000 0x4B200000 .add_sub_ext 3
+    mk .subs_ext 0x7FE00000 0x6B200000 .add_sub_ext 2
+
+    mk .adc 0x7FE0FC00 0x1A000000 .add_sub_carry 0
+    mk .adcs 0x7FE0FC00 0x3A000000 .add_sub_carry 0
+    mk .sbc 0x7FE0FC00 0x5A000000 .add_sub_carry 0
+    mk .sbcs 0x7FE0FC00 0x7A000000 .add_sub_carry 0
+
+    mk .ccmn_reg 0x7FE00C10 0x3A400000 .cond_cmp 0
+    mk .ccmp_reg 0x7FE00C10 0x7A400000 .cond_cmp 0
+    mk .ccmn_imm 0x7FE00C10 0x3A400800 .cond_cmp 1
+    mk .ccmp_imm 0x7FE00C10 0x7A400800 .cond_cmp 1
+
+    mk .csel 0x7FE00C00 0x1A800000 .cond_sel 0
+    mk .csinc 0x7FE00C00 0x1A800400 .cond_sel 0
+    mk .csinv 0x7FE00C00 0x5A800000 .cond_sel 0
+    mk .csneg 0x7FE00C00 0x5A800400 .cond_sel 0
+
+    mk .rbit 0x7FFFFC00 0x5AC00000 .dp_1src 0
+    mk .rev16 0x7FFFFC00 0x5AC00400 .dp_1src 0
+    mk .rev32 0xFFFFFC00 0xDAC00800 .dp_1src 1
+    mk .rev 0xFFFFFC00 0x5AC00800 .dp_1src 2
+    mk .rev 0xFFFFFC00 0xDAC00C00 .dp_1src 1
+    mk .clz 0x7FFFFC00 0x5AC01000 .dp_1src 0
+    mk .cls 0x7FFFFC00 0x5AC01400 .dp_1src 0
+
+    mk .udiv 0x7FE0FC00 0x1AC00800 .dp_2src 0
+    mk .sdiv 0x7FE0FC00 0x1AC00C00 .dp_2src 0
+    mk .lslv 0x7FE0FC00 0x1AC02000 .dp_2src 0
+    mk .lsrv 0x7FE0FC00 0x1AC02400 .dp_2src 0
+    mk .asrv 0x7FE0FC00 0x1AC02800 .dp_2src 0
+    mk .rorv 0x7FE0FC00 0x1AC02C00 .dp_2src 0
+    mk .crc32b 0xFFE0FC00 0x1AC04000 .dp_2src 1
+    mk .crc32h 0xFFE0FC00 0x1AC04400 .dp_2src 1
+    mk .crc32w 0xFFE0FC00 0x1AC04800 .dp_2src 1
+    mk .crc32x 0xFFE0FC00 0x9AC04C00 .dp_2src 2
+    mk .crc32cb 0xFFE0FC00 0x1AC05000 .dp_2src 1
+    mk .crc32ch 0xFFE0FC00 0x1AC05400 .dp_2src 1
+    mk .crc32cw 0xFFE0FC00 0x1AC05800 .dp_2src 1
+    mk .crc32cx 0xFFE0FC00 0x9AC05C00 .dp_2src 2
+
+    mk .madd 0x7FE08000 0x1B000000 .dp_3src 0
+    mk .msub 0x7FE08000 0x1B008000 .dp_3src 0
+    mk .smaddl 0xFFE08000 0x9B200000 .dp_3src 1
+    mk .smsubl 0xFFE08000 0x9B208000 .dp_3src 1
+    mk .smulh 0xFFE0FC00 0x9B407C00 .dp_3src 2
+    mk .umaddl 0xFFE08000 0x9BA00000 .dp_3src 1
+    mk .umsubl 0xFFE08000 0x9BA08000 .dp_3src 1
+    mk .umulh 0xFFE0FC00 0x9BC07C00 .dp_3src 2
+
+    ;; Scalar Floating-Point (S/D)
+    mk .fmov_reg 0xFF3FFC00 0x1E204000 .fp_1src 0
+    mk .fabs 0xFF3FFC00 0x1E20C000 .fp_1src 0
+    mk .fneg 0xFF3FFC00 0x1E214000 .fp_1src 0
+    mk .fsqrt 0xFF3FFC00 0x1E21C000 .fp_1src 0
+    mk .fcvt 0xFF3E7C00 0x1E224000 .fp_cvt 0
+    mk .frintn 0xFF3FFC00 0x1E244000 .fp_1src 0
+    mk .frintp 0xFF3FFC00 0x1E24C000 .fp_1src 0
+    mk .frintm 0xFF3FFC00 0x1E254000 .fp_1src 0
+    mk .frintz 0xFF3FFC00 0x1E25C000 .fp_1src 0
+    mk .frinta 0xFF3FFC00 0x1E264000 .fp_1src 0
+    mk .frintx 0xFF3FFC00 0x1E274000 .fp_1src 0
+    mk .frinti 0xFF3FFC00 0x1E27C000 .fp_1src 0
+
+    mk .fmul 0xFF20FC00 0x1E200800 .fp_2src 0
+    mk .fdiv 0xFF20FC00 0x1E201800 .fp_2src 0
+    mk .fadd 0xFF20FC00 0x1E202800 .fp_2src 0
+    mk .fsub 0xFF20FC00 0x1E203800 .fp_2src 0
+    mk .fmax 0xFF20FC00 0x1E204800 .fp_2src 0
+    mk .fmin 0xFF20FC00 0x1E205800 .fp_2src 0
+    mk .fmaxnm 0xFF20FC00 0x1E206800 .fp_2src 0
+    mk .fminnm 0xFF20FC00 0x1E207800 .fp_2src 0
+
+    mk .fmadd 0xFF208000 0x1F000000 .fp_3src 0
+    mk .fmsub 0xFF208000 0x1F008000 .fp_3src 0
+    mk .fnmadd 0xFF208000 0x1F200000 .fp_3src 0
+    mk .fnmsub 0xFF208000 0x1F208000 .fp_3src 0
+
+    mk .fcmp 0xFF20FC1F 0x1E202000 .fp_cmp 0
+    mk .fcmp_zero 0xFFFFFC1F 0x1E202008 .fp_cmp 1
+    mk .fcmp_zero 0xFFFFFC1F 0x1E602008 .fp_cmp 2
+    mk .fcmpe 0xFF20FC1F 0x1E202010 .fp_cmp 0
+    mk .fcmpe_zero 0xFFFFFC1F 0x1E202018 .fp_cmp 1
+    mk .fcmpe_zero 0xFFFFFC1F 0x1E602018 .fp_cmp 2
+    mk .fccmp 0xFF200C10 0x1E200400 .fp_ccmp 0
+    mk .fccmpe 0xFF200C10 0x1E200410 .fp_ccmp 0
+    mk .fcsel 0xFF200C00 0x1E200C00 .fp_csel 0
+    mk .fmov_imm 0xFF201FE0 0x1E201000 .fp_imm 0
+
+    ;; Scalar FP <-> Integer moves & conversions
+    mk .fmov_fp_to_gp 0xFFFFFC00 0x1E260000 .fp_int 1
+    mk .fmov_gp_to_fp 0xFFFFFC00 0x1E270000 .fp_int 0
+    mk .fmov_fp_to_gp 0xFFFFFC00 0x9E660000 .fp_int 1
+    mk .fmov_gp_to_fp 0xFFFFFC00 0x9E670000 .fp_int 0
+    mk .scvtf 0x7F3FFC00 0x1E220000 .fp_int 2
+    mk .ucvtf 0x7F3FFC00 0x1E230000 .fp_int 2
+    mk .fcvtns 0x7F3FFC00 0x1E200000 .fp_int 3
+    mk .fcvtnu 0x7F3FFC00 0x1E210000 .fp_int 3
+    mk .fcvtas 0x7F3FFC00 0x1E240000 .fp_int 3
+    mk .fcvtau 0x7F3FFC00 0x1E250000 .fp_int 3
+    mk .fcvtps 0x7F3FFC00 0x1E280000 .fp_int 3
+    mk .fcvtpu 0x7F3FFC00 0x1E290000 .fp_int 3
+    mk .fcvtms 0x7F3FFC00 0x1E2C0000 .fp_int 3
+    mk .fcvtmu 0x7F3FFC00 0x1E2D0000 .fp_int 3
+    mk .fcvtzs 0x7F3FFC00 0x1E380000 .fp_int 3
+    mk .fcvtzu 0x7F3FFC00 0x1E390000 .fp_int 3
+
+    ;; AdvSIMD (NEON) Vector — Copy / Element transfer
+    mk .dup_gen 0xBFE0FC00 0x0E000C00 .simd_copy 0
+    mk .umov 0xBFE0FC00 0x0E003C00 .simd_copy 1
+    mk .smov 0xBFE0FC00 0x0E002C00 .simd_copy 2
+    mk .ins_gen 0xFFE0FC00 0x4E001C00 .simd_copy 3
+
+    ;; AdvSIMD (NEON) Vector — 3-Same Integer
+    mk .add_vec 0xBF20FC00 0x0E208400 .simd_3same 0
+    mk .sub_vec 0xBF20FC00 0x2E208400 .simd_3same 0
+    mk .mul_vec 0xBF20FC00 0x0E209C00 .simd_3same 1
+    mk .mla_vec 0xBF20FC00 0x0E209400 .simd_3same 1
+    mk .mls_vec 0xBF20FC00 0x2E209400 .simd_3same 1
+    mk .cmeq_vec 0xBF20FC00 0x2E208C00 .simd_3same 0
+    mk .cmgt_vec 0xBF20FC00 0x0E203400 .simd_3same 0
+    mk .cmge_vec 0xBF20FC00 0x0E203C00 .simd_3same 0
+    mk .cmhi_vec 0xBF20FC00 0x2E203400 .simd_3same 0
+    mk .cmhs_vec 0xBF20FC00 0x2E203C00 .simd_3same 0
+    mk .cmtst_vec 0xBF20FC00 0x0E208C00 .simd_3same 0
+
+    ;; AdvSIMD (NEON) Vector — 3-Same Bitwise (8B/16B)
+    mk .and_vec 0xBFE0FC00 0x0E201C00 .simd_3same_bit 0
+    mk .bic_vec 0xBFE0FC00 0x0E601C00 .simd_3same_bit 0
+    mk .orr_vec 0xBFE0FC00 0x0EA01C00 .simd_3same_bit 0
+    mk .eor_vec 0xBFE0FC00 0x2E201C00 .simd_3same_bit 0
+    mk .bsl_vec 0xBFE0FC00 0x2E601C00 .simd_3same_bit 0
+    mk .bit_vec 0xBFE0FC00 0x2EA01C00 .simd_3same_bit 0
+    mk .bif_vec 0xBFE0FC00 0x2EE01C00 .simd_3same_bit 0
+
+    ;; AdvSIMD (NEON) Vector — 3-Same Floating-Point (2S/4S/2D)
+    mk .fadd_vec 0xBFA0FC00 0x0E20D400 .simd_3same_fp 0
+    mk .fsub_vec 0xBFA0FC00 0x0EA0D400 .simd_3same_fp 0
+    mk .fmul_vec 0xBFA0FC00 0x2E20DC00 .simd_3same_fp 0
+    mk .fdiv_vec 0xBFA0FC00 0x2E20FC00 .simd_3same_fp 0
+    mk .fmla_vec 0xBFA0FC00 0x0E20CC00 .simd_3same_fp 0
+    mk .fmls_vec 0xBFA0FC00 0x0EA0CC00 .simd_3same_fp 0
+    mk .fmax_vec 0xBFA0FC00 0x0E20F400 .simd_3same_fp 0
+    mk .fmin_vec 0xBFA0FC00 0x0EA0F400 .simd_3same_fp 0
+    mk .fcmeq_vec 0xBFA0FC00 0x0E20E400 .simd_3same_fp 0
+    mk .fcmge_vec 0xBFA0FC00 0x2E20E400 .simd_3same_fp 0
+    mk .fcmgt_vec 0xBFA0FC00 0x2EA0E400 .simd_3same_fp 0
+
+    ;; AdvSIMD (NEON) Vector — 2-Reg Misc (Int, Byte, FP)
+    mk .not_vec 0xBFFFFC00 0x2E205800 .simd_2misc_byte 0
+    mk .cnt_vec 0xBFFFFC00 0x0E205800 .simd_2misc_byte 0
+    mk .abs_vec 0xBF3FFC00 0x0E20B800 .simd_2misc 0
+    mk .neg_vec 0xBF3FFC00 0x2E20B800 .simd_2misc 0
+    mk .fabs_vec 0xBFBFFC00 0x0EA0F800 .simd_2misc_fp 0
+    mk .fneg_vec 0xBFBFFC00 0x2EA0F800 .simd_2misc_fp 0
+    mk .fsqrt_vec 0xBFBFFC00 0x2EA1F800 .simd_2misc_fp 0
+    mk .scvtf_vec 0xBFBFFC00 0x0E21D800 .simd_2misc_fp 0
+    mk .ucvtf_vec 0xBFBFFC00 0x2E21D800 .simd_2misc_fp 0
+    mk .fcvtzs_vec 0xBFBFFC00 0x0EA1B800 .simd_2misc_fp 0
+    mk .fcvtzu_vec 0xBFBFFC00 0x2EA1B800 .simd_2misc_fp 0
+
+    ;; AdvSIMD (NEON) Vector — Across-Lanes & Permute & EXT
+    mk .smaxv_vec 0xBF3FFC00 0x0E30A800 .simd_across 0
+    mk .sminv_vec 0xBF3FFC00 0x0E31A800 .simd_across 0
+    mk .umaxv_vec 0xBF3FFC00 0x2E30A800 .simd_across 0
+    mk .uminv_vec 0xBF3FFC00 0x2E31A800 .simd_across 0
+    mk .addv_vec 0xBF3FFC00 0x0E31B800 .simd_across 0
+    mk .uzp1_vec 0xBF20FC00 0x0E001800 .simd_perm 0
+    mk .trn1_vec 0xBF20FC00 0x0E002800 .simd_perm 0
+    mk .zip1_vec 0xBF20FC00 0x0E003800 .simd_perm 0
+    mk .uzp2_vec 0xBF20FC00 0x0E005800 .simd_perm 0
+    mk .trn2_vec 0xBF20FC00 0x0E006800 .simd_perm 0
+    mk .zip2_vec 0xBF20FC00 0x0E007800 .simd_perm 0
+    mk .ext_vec 0xBFE08400 0x2E000000 .simd_ext 0
+]
+
+;;; Returns the number of A64 encoding specifications in `specs`.
+public specCount = fun () -> USize.
+    specs.len
+
+;;; Returns the `idx`-th `EncodingSpec`.
+public specAt = fun idx: USize -> EncodingSpec.
+    specs[idx]

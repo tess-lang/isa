@@ -1,0 +1,20 @@
+{
+    .name = "isa"
+    .version = "0.1.0"
+    .src = "src"
+    .entry = "src/lib.tess"
+    .build = "build.tess"
+    .target = "native"
+    .targets = {
+        .libx86_64 = {
+            .entry = "src/x86_64/c_api.tess"
+            .target = "native"
+            .kind = "staticlib"
+        }
+        .libaarch64 = {
+            .entry = "src/aarch64/c_api.tess"
+            .target = "native"
+            .kind = "staticlib"
+        }
+    }
+}

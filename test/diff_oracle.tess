@@ -1,0 +1,816 @@
+;;; Differential verification oracle comparing `~/x86_64` and `~/aarch64` against
+;;; GNU Binutils (`as`/`objdump`, `aarch64-linux-gnu-as`/`aarch64-linux-gnu-objdump`)
+;;; and LLVM (`llvm-mc`).
+
+x86 = ~/x86_64/mod
+a64 = ~/aarch64/mod
+
+private regOp = fun r: x86/Register -> x86/Operand. x86/Operand{ .reg = r }
+private immOp = fun v: I64 -> x86/Operand. x86/Operand{ .imm = v }
+private relOp = fun r: I32 -> x86/Operand. x86/Operand{ .rel = r }
+private memOp = fun m: x86/Mem -> x86/Operand. x86/Operand{ .mem = m }
+
+private hasTool = fun R: Region, prog: ptr 'Constant slice U8 -> Bool
+    with [/mem/ReadWrite R, /mem/Alloc R, /process/Process R, /host/Interop, /ctrl/Err].
+        cmd = local (/process/Command R).init "which"
+        defer cmd.deinit ()
+        cmd.arg prog
+        cap = (cmd.runCaptureExt ()) catch return false
+        c = local cap
+        defer c.deinit ()
+        c.exit_code == 0
+
+private firstWord = fun s: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    i = local USize 0
+    while i < s.len and (s[i] == ' ' or s[i] == '\t').
+        i <- i + 1
+    start : USize = i
+    while i < s.len and s[i] != ' ' and s[i] != '\t' and s[i] != '\r' and s[i] != '\n'.
+        i <- i + 1
+    s[start ..< i]
+
+private extractObjdumpMnemonic = fun line: ptr $R slice U8 -> opt ptr R slice U8 with [/mem/Read R].
+    ;; GNU objdump lines look like: `   0:\t48 89 c3 \tmov    rbx,rax`
+    ;; Find the second tab (`\t`), then return the mnemonic token.
+    tabs = local U8 0
+    t2_idx = local USize 0
+    i = local USize 0
+    while i < line.len.
+        when line[i] == '\t'.
+            tabs <- tabs + 1
+            when tabs == 2.
+                t2_idx <- i
+                break
+        i <- i + 1
+    when tabs < 2. return null
+    rest = line[t2_idx + 1 ..< line.len]
+    w = firstWord rest
+    when w.len == 0. return null
+    w
+
+private x86Canon = fun m: ptr $R slice U8 -> opt ptr 'Constant slice U8 with [/mem/Read R].
+    if /str/eql m "jz". "je"
+    else if /str/eql m "jnz". "jne"
+    else if /str/eql m "jnae" or /str/eql m "jc". "jb"
+    else if /str/eql m "jnb" or /str/eql m "jnc". "jae"
+    else if /str/eql m "jna". "jbe"
+    else if /str/eql m "jnbe". "ja"
+    else if /str/eql m "jnge". "jl"
+    else if /str/eql m "jnl". "jge"
+    else if /str/eql m "jng". "jle"
+    else if /str/eql m "jnle". "jg"
+    else if /str/eql m "sal". "shl"
+    else if /str/eql m "repz". "rep"
+    else if /str/eql m "repnz". "repne"
+    else if /str/eql m "setz". "sete"
+    else if /str/eql m "setnz". "setne"
+    else if /str/eql m "cmovz". "cmove"
+    else if /str/eql m "cmovnz". "cmovne"
+    else if /str/eql m "data16". "nop"
+    else null
+
+private x86MnemonicEql = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when /str/eql a b. return true
+        match x86Canon a.
+            val ca => match x86Canon b.
+                val cb => /str/eql ca cb
+                null => /str/eql ca b
+            null => match x86Canon b.
+                val cb => /str/eql a cb
+                null => false
+
+private a64Canon = fun m: ptr $R slice U8 -> opt ptr 'Constant slice U8 with [/mem/Read R].
+    if /str/eql m "b.hs". "b.cs"
+    else if /str/eql m "b.lo". "b.cc"
+    else if /str/eql m "movi". "mov"
+    else null
+
+private a64MnemonicEql = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when /str/eql a b. return true
+        match a64Canon a.
+            val ca => match a64Canon b.
+                val cb => /str/eql ca cb
+                null => /str/eql ca b
+            null => match a64Canon b.
+                val cb => /str/eql a cb
+                null => false
+
+private appendHexBytesForLlvmMc = fun
+    buf: ptr $Rb (/mem/ArrayList $R U8)
+    data: ptr $Rd slice U8
+-> () with [/mem/Read Rd, /mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    hex_chars = "0123456789abcdef"
+    i = local USize 0
+    while i < data.len.
+        when i > 0. buf.append ' '
+        b = data[i]
+        buf.appendSlice "0x"
+        buf.append hex_chars[USize (b bshr 4)]
+        buf.append hex_chars[USize (b band 15)]
+        i <- i + 1
+    buf.append '\n'
+
+private verifyX86Forward = fun R: Region, tmp_dir: ptr $Rt slice U8 -> ()
+    with [
+        /mem/Read Rt
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        corpus = local (/mem/ArrayList R x86/Instruction).empty
+        defer corpus.deinit ()
+
+        ;; GP moves, REX, SIB, RIP-relative, extensions
+        corpus.append (x86/Instruction.binary .mov (regOp .rbx) (regOp .rax))
+        corpus.append (x86/Instruction.binary .mov (regOp .r15) (regOp .r8))
+        corpus.append (x86/Instruction.binary .mov (regOp .dil) (immOp 0x10))
+        corpus.append (x86/Instruction.binary .mov (regOp .eax) (immOp 0x12345678))
+        corpus.append (x86/Instruction.binary .movabs (regOp .rax) (immOp (/instr/castWrap I64 (U64 0x8877665544332211))))
+        corpus.append (x86/Instruction.binary .mov (regOp .rax) (memOp (x86/Mem.baseDisp .qword .rbp -8)))
+        corpus.append (x86/Instruction.binary .mov (regOp .r12) (memOp (x86/Mem.baseDisp .qword .rsp 0)))
+        corpus.append (x86/Instruction.binary .mov (regOp .r13) (memOp (x86/Mem.baseDisp .qword .r12 16)))
+        corpus.append (x86/Instruction.binary .mov (regOp .rdx) (memOp (x86/Mem.baseDisp .qword .r13 0)))
+        corpus.append (x86/Instruction.binary .lea (regOp .rax) (memOp (x86/Mem.ripRel .none 0x1234)))
+        corpus.append (x86/Instruction.binary .lea (regOp .rdx) (memOp (x86/Mem.sib .none .rdi .r14 8 0x200)))
+        corpus.append (x86/Instruction.binary .movzx (regOp .eax) (regOp .bl))
+        corpus.append (x86/Instruction.binary .movsx (regOp .rax) (regOp .cx))
+        corpus.append (x86/Instruction.binary .movsxd (regOp .rax) (regOp .edi))
+        corpus.append (x86/Instruction.binary .xchg (regOp .r8d) (regOp .eax))
+        corpus.append (x86/Instruction.unary .bswap (regOp .r11))
+        corpus.append (x86/Instruction.binary .movbe (regOp .rax) (memOp (x86/Mem.baseDisp .qword .rdi 8)))
+        corpus.append (x86/Instruction.unary .push (regOp .rbp))
+        corpus.append (x86/Instruction.unary .pop (regOp .r15))
+        corpus.append (x86/Instruction.zero .cdqe)
+        corpus.append (x86/Instruction.zero .cqo)
+        corpus.append (x86/Instruction.binary .cmove (regOp .rax) (regOp .rcx))
+        corpus.append (x86/Instruction.binary .cmovg (regOp .r9) (regOp .r10))
+
+        ;; Integer ALU, mul/div, shifts, bitops, setcc
+        corpus.append (x86/Instruction.binary .add (regOp .rax) (immOp 42))
+        corpus.append (x86/Instruction.binary .sub (regOp .rsp) (immOp 0x100))
+        corpus.append (x86/Instruction.binary .adc (regOp .r8) (regOp .r9))
+        corpus.append (x86/Instruction.binary .sbb (regOp .rcx) (regOp .rdx))
+        corpus.append (x86/Instruction.binary .and (regOp .edi) (immOp 0xFF))
+        corpus.append (x86/Instruction.binary .or (regOp .rsi) (regOp .rdi))
+        corpus.append (x86/Instruction.binary .xor (regOp .eax) (regOp .eax))
+        corpus.append (x86/Instruction.binary .cmp (regOp .rax) (immOp -1))
+        corpus.append (x86/Instruction.binary .test (regOp .ecx) (regOp .ecx))
+        corpus.append (x86/Instruction.unary .inc (regOp .r14))
+        corpus.append (x86/Instruction.unary .dec (regOp .edx))
+        corpus.append (x86/Instruction.unary .neg (regOp .rax))
+        corpus.append (x86/Instruction.unary .not (regOp .rbx))
+        corpus.append (x86/Instruction.binary .imul (regOp .rax) (regOp .rcx))
+        corpus.append (x86/Instruction.ternary .imul (regOp .r8) (regOp .r9) (immOp 7))
+        corpus.append (x86/Instruction.unary .idiv (regOp .rcx))
+        corpus.append (x86/Instruction.binary .shl (regOp .rax) (immOp 3))
+        corpus.append (x86/Instruction.binary .shr (regOp .rbx) (regOp .cl))
+        corpus.append (x86/Instruction.binary .sar (regOp .r10) (immOp 1))
+        corpus.append (x86/Instruction.binary .rol (regOp .edi) (immOp 5))
+        corpus.append (x86/Instruction.binary .ror (regOp .rsi) (immOp 13))
+        corpus.append (x86/Instruction.ternary .shld (regOp .rax) (regOp .rbx) (immOp 4))
+        corpus.append (x86/Instruction.ternary .shrd (regOp .rcx) (regOp .rdx) (regOp .cl))
+        corpus.append (x86/Instruction.binary .bt (regOp .rax) (immOp 7))
+        corpus.append (x86/Instruction.binary .bts (regOp .rbx) (regOp .rcx))
+        corpus.append (x86/Instruction.binary .bsf (regOp .rax) (regOp .rcx))
+        corpus.append (x86/Instruction.binary .bsr (regOp .r8d) (regOp .r9d))
+        corpus.append (x86/Instruction.binary .popcnt (regOp .r10) (regOp .r11))
+        corpus.append (x86/Instruction.binary .lzcnt (regOp .rax) (regOp .rdi))
+        corpus.append (x86/Instruction.binary .tzcnt (regOp .rcx) (regOp .rsi))
+        corpus.append (x86/Instruction.binary .crc32 (regOp .eax) (regOp .edi))
+        corpus.append (x86/Instruction.unary .sete (regOp .al))
+        corpus.append (x86/Instruction.unary .setl (regOp .r8b))
+
+        ;; BMI1 & BMI2 (VEX)
+        corpus.append (x86/Instruction.ternary .andn (regOp .rax) (regOp .rbx) (regOp .rcx))
+        corpus.append (x86/Instruction.ternary .bextr (regOp .r8) (regOp .r9) (regOp .r10))
+        corpus.append (x86/Instruction.binary .blsi (regOp .eax) (regOp .ebx))
+        corpus.append (x86/Instruction.binary .blsmsk (regOp .rcx) (regOp .rdx))
+        corpus.append (x86/Instruction.binary .blsr (regOp .rdi) (regOp .rsi))
+        corpus.append (x86/Instruction.ternary .bzhi (regOp .rax) (regOp .rcx) (regOp .rdx))
+        corpus.append (x86/Instruction.ternary .mulx (regOp .r8) (regOp .r9) (regOp .r10))
+        corpus.append (x86/Instruction.ternary .pdep (regOp .rax) (regOp .rbx) (regOp .rcx))
+        corpus.append (x86/Instruction.ternary .pext (regOp .rdx) (regOp .rsi) (regOp .rdi))
+        corpus.append (x86/Instruction.ternary .rorx (regOp .r11) (regOp .r12) (immOp 17))
+        corpus.append (x86/Instruction.ternary .sarx (regOp .rax) (regOp .rbx) (regOp .rcx))
+        corpus.append (x86/Instruction.ternary .shlx (regOp .rax) (regOp .rbx) (regOp .rcx))
+        corpus.append (x86/Instruction.ternary .shrx (regOp .r8d) (regOp .r9d) (regOp .r10d))
+
+        ;; Atomics, fences, branches, CET, traps & syscalls
+        corpus.append ((x86/Instruction.binary .cmpxchg (memOp (x86/Mem.baseDisp .dword .rdi 0)) (regOp .esi)).withPrefix x86/bits/PFX_LOCK)
+        corpus.append ((x86/Instruction.binary .xadd (memOp (x86/Mem.baseDisp .qword .rdi 8)) (regOp .rax)).withPrefix x86/bits/PFX_LOCK)
+        corpus.append ((x86/Instruction.unary .cmpxchg16b (memOp (x86/Mem.baseDisp .xmmword .rdi 0))).withPrefix x86/bits/PFX_LOCK)
+        corpus.append (x86/Instruction.zero .mfence)
+        corpus.append (x86/Instruction.zero .lfence)
+        corpus.append (x86/Instruction.zero .sfence)
+        corpus.append (x86/Instruction.zero .pause)
+        corpus.append (x86/Instruction.zero .endbr64)
+        corpus.append (x86/Instruction.zero .nop)
+        corpus.append (x86/Instruction.unary .jmp (relOp 16))
+        corpus.append (x86/Instruction.unary .je (relOp -8))
+        corpus.append (x86/Instruction.unary .jne (relOp 0x1000))
+        corpus.append (x86/Instruction.unary .call (relOp 0x200))
+        corpus.append (x86/Instruction.unary .call (regOp .rax))
+        corpus.append (x86/Instruction.zero .ret)
+        corpus.append (x86/Instruction.zero .int3)
+        corpus.append (x86/Instruction.zero .ud2)
+        corpus.append (x86/Instruction.zero .syscall)
+        corpus.append (x86/Instruction.zero .cpuid)
+        corpus.append (x86/Instruction.zero .rdtsc)
+
+        ;; SSE / SSE2 / SSE4.1 / SSE4.2
+        corpus.append (x86/Instruction.binary .movaps (regOp .xmm0) (regOp .xmm1))
+        corpus.append (x86/Instruction.binary .movups (regOp .xmm8) (memOp (x86/Mem.baseDisp .xmmword .rdi 0)))
+        corpus.append (x86/Instruction.binary .movdqa (regOp .xmm2) (regOp .xmm3))
+        corpus.append (x86/Instruction.binary .movdqu (memOp (x86/Mem.baseDisp .xmmword .rsi 16)) (regOp .xmm4))
+        corpus.append (x86/Instruction.binary .movss (regOp .xmm0) (regOp .xmm5))
+        corpus.append (x86/Instruction.binary .movsd (regOp .xmm1) (regOp .xmm6))
+        corpus.append (x86/Instruction.binary .movd (regOp .xmm0) (regOp .eax))
+        corpus.append (x86/Instruction.binary .movq (regOp .rax) (regOp .xmm1))
+        corpus.append (x86/Instruction.binary .addss (regOp .xmm0) (regOp .xmm1))
+        corpus.append (x86/Instruction.binary .addsd (regOp .xmm2) (regOp .xmm3))
+        corpus.append (x86/Instruction.binary .subsd (regOp .xmm4) (regOp .xmm5))
+        corpus.append (x86/Instruction.binary .mulsd (regOp .xmm6) (regOp .xmm7))
+        corpus.append (x86/Instruction.binary .divsd (regOp .xmm8) (regOp .xmm9))
+        corpus.append (x86/Instruction.binary .sqrtsd (regOp .xmm0) (regOp .xmm1))
+        corpus.append (x86/Instruction.binary .minsd (regOp .xmm2) (regOp .xmm3))
+        corpus.append (x86/Instruction.binary .maxsd (regOp .xmm4) (regOp .xmm5))
+        corpus.append (x86/Instruction.binary .ucomisd (regOp .xmm0) (regOp .xmm1))
+        corpus.append (x86/Instruction.ternary .roundsd (regOp .xmm0) (regOp .xmm1) (immOp 3))
+        corpus.append (x86/Instruction.binary .cvtsi2sd (regOp .xmm0) (regOp .rax))
+        corpus.append (x86/Instruction.binary .cvttsd2si (regOp .rax) (regOp .xmm0))
+        corpus.append (x86/Instruction.binary .cvtss2sd (regOp .xmm1) (regOp .xmm2))
+        corpus.append (x86/Instruction.binary .cvtsd2ss (regOp .xmm3) (regOp .xmm4))
+        corpus.append (x86/Instruction.binary .paddd (regOp .xmm0) (regOp .xmm1))
+        corpus.append (x86/Instruction.binary .psubq (regOp .xmm2) (regOp .xmm3))
+        corpus.append (x86/Instruction.binary .pmulld (regOp .xmm4) (regOp .xmm5))
+        corpus.append (x86/Instruction.binary .pxor (regOp .xmm0) (regOp .xmm0))
+        corpus.append (x86/Instruction.binary .pcmpeqd (regOp .xmm6) (regOp .xmm7))
+        corpus.append (x86/Instruction.binary .pcmpgtq (regOp .xmm8) (regOp .xmm9))
+        corpus.append (x86/Instruction.ternary .pshufd (regOp .xmm0) (regOp .xmm1) (immOp 0x1B))
+        corpus.append (x86/Instruction.ternary .pextrd (regOp .eax) (regOp .xmm2) (immOp 2))
+        corpus.append (x86/Instruction.ternary .pinsrd (regOp .xmm3) (regOp .edi) (immOp 1))
+        corpus.append (x86/Instruction.binary .pmovsxwd (regOp .xmm4) (regOp .xmm5))
+        corpus.append (x86/Instruction.binary .ptest (regOp .xmm0) (regOp .xmm1))
+
+        ;; Encode every instruction into flat binary + verify self round-trip.
+        bin = local (/mem/ArrayList R U8).empty
+        defer bin.deinit ()
+        mc_in = local (/mem/ArrayList R U8).empty
+        defer mc_in.deinit ()
+
+        csl = corpus.slice ()
+        i = local USize 0
+        while i < csl.len.
+            ix = csl[i]
+            match x86/encode ix.
+                .error _ => /ctrl/fail 'DiffX86 "corpus x86_64 instruction failed to encode"
+                .okay eb => do
+                    e = local eb
+                    esl = e.slice ()
+                    bin.appendSlice esl
+                    appendHexBytesForLlvmMc @mc_in esl
+                    match x86/decode esl.
+                        .error _ => /ctrl/fail 'DiffX86 "corpus x86_64 instruction failed self-decode"
+                        .okay dr => when dr.len != e.len or dr.inst != ix.
+                            /ctrl/fail 'DiffX86 "corpus x86_64 self round-trip mismatch"
+            i <- i + 1
+
+        bin_path = /fs/pathJoin R tmp_dir "x86_64_corpus.bin"
+        defer when bin_path.len > 0. /mem/free bin_path
+        /fs/writeBytes R bin_path (bin.slice ())
+
+        ;; Oracle 1: GNU objdump -D -b binary -m i386:x86-64 -M intel
+        when hasTool R "objdump".
+            cmd = local (/process/Command R).init "objdump"
+            defer cmd.deinit ()
+            cmd.arg "-D"
+            cmd.arg "-b"
+            cmd.arg "binary"
+            cmd.arg "-m"
+            cmd.arg "i386:x86-64"
+            cmd.arg "-M"
+            cmd.arg "intel"
+            cmd.arg bin_path
+            cap = local cmd.runCaptureExt ()
+            defer cap.deinit ()
+            when cap.exit_code != 0. /ctrl/fail 'DiffX86 "GNU objdump failed on x86_64 corpus"
+            when /str/contains cap.stdout "(bad)". /ctrl/fail 'DiffX86 "GNU objdump reported (bad) on x86_64 corpus"
+
+            ;; Compare mnemonic sequence line-by-line against our corpus.
+            matched = local USize 0
+            pos = local USize 0
+            out_s = cap.stdout
+            while pos < out_s.len.
+                end = local USize pos
+                while end < out_s.len and out_s[end] != '\n'. end <- end + 1
+                line = out_s[pos ..< end]
+                when extractObjdumpMnemonic line is val mn_raw.
+                    when matched < csl.len.
+                        want_ix = csl[matched]
+                        want_mn : ptr 'Constant slice U8 = if want_ix.prefixes band x86/bits/PFX_LOCK != 0.
+                            "lock"
+                        else
+                            x86/tagName want_ix.tag
+                        unless x86MnemonicEql mn_raw want_mn.
+                            /io/stderr.writeAll "x86_64 objdump mnemonic mismatch at #"
+                            /io/stderr.printVal matched
+                            /io/stderr.writeAll ": want="
+                            /io/stderr.writeAll want_mn
+                            /io/stderr.writeAll " got="
+                            /io/stderr.println mn_raw
+                            /ctrl/fail 'DiffX86 "x86_64 GNU objdump mnemonic mismatch"
+                    matched <- matched + 1
+                pos <- if end < out_s.len. end + 1 else out_s.len
+            when matched != csl.len.
+                /io/stderr.writeAll "x86_64 objdump count mismatch: want="
+                /io/stderr.printVal csl.len
+                /io/stderr.writeAll " got="
+                /io/stderr.printlnVal matched
+                /ctrl/fail 'DiffX86 "x86_64 GNU objdump instruction count mismatch"
+            /io/stdout.writeAll "  [x86_64] GNU objdump forward oracle PASS ("
+            /io/stdout.printVal matched
+            /io/stdout.println " instructions)"
+
+        ;; Oracle 2: LLVM llvm-mc -disassemble -triple=x86_64 --output-asm-variant=1
+        when hasTool R "llvm-mc".
+            mc_path = /fs/pathJoin R tmp_dir "x86_64_mc.hex"
+            defer when mc_path.len > 0. /mem/free mc_path
+            /fs/writeBytes R mc_path (mc_in.slice ())
+
+            cmd = local (/process/Command R).init "llvm-mc"
+            defer cmd.deinit ()
+            cmd.arg "-disassemble"
+            cmd.arg "-triple=x86_64"
+            cmd.arg "-mattr=+bmi,+bmi2,+popcnt,+lzcnt,+sse4.2,+movbe"
+            cmd.arg "--output-asm-variant=1"
+            cmd.arg mc_path
+            cap = local cmd.runCaptureExt ()
+            defer cap.deinit ()
+            when cap.exit_code != 0 or /str/contains cap.stderr "invalid instruction".
+                when cap.stderr.len > 0. /io/stderr.writeAll cap.stderr
+                /ctrl/fail 'DiffX86 "llvm-mc failed on x86_64 corpus"
+            matched = local USize 0
+            pending_lock = local false
+            pos = local USize 0
+            out_s = cap.stdout
+            while pos < out_s.len.
+                end = local USize pos
+                while end < out_s.len and out_s[end] != '\n'. end <- end + 1
+                line = out_s[pos ..< end]
+                w = firstWord line
+                when w.len > 0 and w[0] != '.' and w[0] != '#'.
+                    if
+                        /str/eql w "lock"
+                        not /str/contains line ","
+                        not /str/contains line "["
+                    .
+                        pending_lock <- true
+                    else
+                        when matched < csl.len.
+                            want_ix = csl[matched]
+                            want_lock = want_ix.prefixes band x86/bits/PFX_LOCK != 0
+                            when want_lock and not pending_lock.
+                                /ctrl/fail 'DiffX86 "x86_64 llvm-mc missed expected lock prefix"
+                            want_mn = x86/tagName want_ix.tag
+                            unless x86MnemonicEql w want_mn.
+                                /io/stderr.writeAll "x86_64 llvm-mc mnemonic mismatch at #"
+                                /io/stderr.printVal matched
+                                /io/stderr.writeAll ": want="
+                                /io/stderr.writeAll want_mn
+                                /io/stderr.writeAll " got="
+                                /io/stderr.println w
+                                /ctrl/fail 'DiffX86 "x86_64 llvm-mc mnemonic mismatch"
+                        pending_lock <- false
+                        matched <- matched + 1
+                pos <- if end < out_s.len. end + 1 else out_s.len
+            when matched != csl.len. /ctrl/fail 'DiffX86 "x86_64 llvm-mc instruction count mismatch"
+            /io/stdout.writeAll "  [x86_64] LLVM llvm-mc forward oracle PASS ("
+            /io/stdout.printVal matched
+            /io/stdout.println " instructions)"
+
+private verifyX86Reverse = fun R: Region, tmp_dir: ptr $Rt slice U8 -> ()
+    with [
+        /mem/Read Rt
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        unless hasTool R "as" and hasTool R "objcopy". return
+
+        asm_src = ".intel_syntax noprefix\n.text\npush rbp\nmov rbp, rsp\nsub rsp, 32\nmov qword ptr [rbp - 8], rdi\nmov eax, dword ptr [rbp - 8]\nadd eax, 42\nimul rax, rdi, 7\nlea rdx, [rip + 16]\nshlx r8, r9, r10\npopcnt r11, rax\naddsd xmm0, xmm1\ncvtsi2sd xmm2, rax\nlock xadd qword ptr [rdi], rax\nendbr64\npause\nadd rsp, 32\npop rbp\nret\n"
+        s_path = /fs/pathJoin R tmp_dir "x86_rev.s"
+        defer when s_path.len > 0. /mem/free s_path
+        o_path = /fs/pathJoin R tmp_dir "x86_rev.o"
+        defer when o_path.len > 0. /mem/free o_path
+        b_path = /fs/pathJoin R tmp_dir "x86_rev.bin"
+        defer when b_path.len > 0. /mem/free b_path
+        /fs/writeBytes R s_path asm_src
+
+        cas = local (/process/Command R).init "as"
+        defer cas.deinit ()
+        cas.arg "--64"
+        cas.arg "-o"
+        cas.arg o_path
+        cas.arg s_path
+        c1 = local cas.runCaptureExt ()
+        defer c1.deinit ()
+        when c1.exit_code != 0. /ctrl/fail 'DiffX86Rev "GNU as --64 failed"
+
+        coc = local (/process/Command R).init "objcopy"
+        defer coc.deinit ()
+        coc.arg "-O"
+        coc.arg "binary"
+        coc.arg "-j"
+        coc.arg ".text"
+        coc.arg o_path
+        coc.arg b_path
+        c2 = local coc.runCaptureExt ()
+        defer c2.deinit ()
+        when c2.exit_code != 0. /ctrl/fail 'DiffX86Rev "objcopy failed"
+
+        code = /fs/readFile R b_path
+        defer when code.len > 0. /mem/free code
+
+        dis = local x86/disassembler code 0x400000
+        cnt = local USize 0
+        while dis.next () is val res.
+            match res.
+                .error _ => /ctrl/fail 'DiffX86Rev "failed to decode GNU as x86_64 instruction"
+                .okay item => do
+                    match x86/encode item.inst.
+                        .error _ => /ctrl/fail 'DiffX86Rev "failed to re-encode GNU as x86_64 instruction"
+                        .okay eb => do
+                            e = local eb
+                            match x86/decode (e.slice ()).
+                                .error _ => /ctrl/fail 'DiffX86Rev "re-encoded x86_64 instruction failed decode"
+                                .okay dr2 => when dr2.inst != item.inst.
+                                    /ctrl/fail 'DiffX86Rev "x86_64 GNU as round-trip mismatch"
+                    cnt <- cnt + 1
+        when cnt != 18. /ctrl/fail 'DiffX86Rev "unexpected decoded instruction count from GNU as"
+        /io/stdout.writeAll "  [x86_64] GNU as reverse oracle PASS ("
+        /io/stdout.printVal cnt
+        /io/stdout.println " instructions)"
+
+private verifyA64Forward = fun R: Region, tmp_dir: ptr $Rt slice U8 -> ()
+    with [
+        /mem/Read Rt
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        corpus = local (/mem/ArrayList R a64/Instruction).empty
+        defer corpus.deinit ()
+
+        ;; Data processing - Immediate
+        corpus.append a64/Instruction{ .op = .adr, .rd = .x0, .imm = 64 }
+        corpus.append a64/Instruction{ .op = .adrp, .rd = .x1, .imm = 8192 }
+        corpus.append a64/Instruction{ .op = .add_imm, .rd = .x0, .rn = .x1, .imm = 42 }
+        corpus.append a64/Instruction{ .op = .add_imm, .rd = .sp, .rn = .sp, .imm = 16 }
+        corpus.append a64/Instruction{ .op = .sub_imm, .rd = .x2, .rn = .x3, .imm = 1, .imm2 = 12 }
+        corpus.append (a64/Instruction.cmpImm .x4 100)
+        corpus.append a64/Instruction{ .op = .and_imm, .rd = .x0, .rn = .x1, .imm = 0xFF }
+        corpus.append a64/Instruction{ .op = .orr_imm, .rd = .w2, .rn = .w3, .imm = 0x0F0F0F0F }
+        corpus.append a64/Instruction{ .op = .eor_imm, .rd = .x5, .rn = .x6, .imm = 0x5555555555555555 }
+        corpus.append a64/Instruction{ .op = .movz, .rd = .x7, .imm = 0x1234, .imm2 = 16 }
+        corpus.append a64/Instruction{ .op = .movk, .rd = .x7, .imm = 0x5678, .imm2 = 32 }
+        corpus.append a64/Instruction{ .op = .movn, .rd = .w8, .imm = 0xFF, .imm2 = 0 }
+        corpus.append (a64/Instruction.lslImm .x0 .x1 5)
+        corpus.append (a64/Instruction.lsrImm .x2 .x3 7)
+        corpus.append (a64/Instruction.asrImm .w4 .w5 3)
+        corpus.append a64/Instruction{ .op = .extr, .rd = .x6, .rn = .x7, .rm = .x8, .imm = 12 }
+
+        ;; Branches, exceptions, hints, barriers & sysreg
+        corpus.append a64/Instruction{ .op = .b, .imm = 32 }
+        corpus.append a64/Instruction{ .op = .bl, .imm = -16 }
+        corpus.append a64/Instruction{ .op = .b_cond, .imm = 24, .cond = .eq }
+        corpus.append a64/Instruction{ .op = .b_cond, .imm = -12, .cond = .lt }
+        corpus.append a64/Instruction{ .op = .cbz, .rd = .x0, .imm = 16 }
+        corpus.append a64/Instruction{ .op = .cbnz, .rd = .w1, .imm = -8 }
+        corpus.append a64/Instruction{ .op = .tbz, .rd = .x2, .imm = 20, .imm2 = 40 }
+        corpus.append a64/Instruction{ .op = .tbnz, .rd = .w3, .imm = -16, .imm2 = 7 }
+        corpus.append a64/Instruction{ .op = .br, .rn = .x16 }
+        corpus.append a64/Instruction{ .op = .blr, .rn = .x17 }
+        corpus.append (a64/Instruction.ret .x30)
+        corpus.append a64/Instruction{ .op = .svc, .imm = 0 }
+        corpus.append a64/Instruction{ .op = .brk, .imm = 1 }
+        corpus.append (a64/Instruction.nop ())
+        corpus.append a64/Instruction{ .op = .yield }
+        corpus.append a64/Instruction{ .op = .bti, .flags = 1 }
+        corpus.append a64/Instruction{ .op = .dmb, .imm = 11 }
+        corpus.append a64/Instruction{ .op = .dsb, .imm = 15 }
+        corpus.append a64/Instruction{ .op = .isb, .imm = 15 }
+        corpus.append a64/Instruction{ .op = .mrs, .rd = .x0, .imm2 = a64/reg/SYS_TPIDR_EL0 }
+        corpus.append a64/Instruction{ .op = .msr, .rd = .x1, .imm2 = a64/reg/SYS_NZCV }
+
+        ;; Loads & stores (literal, pair, single GP & FP)
+        corpus.append a64/Instruction{ .op = .ldr_lit, .rd = .x0, .imm = 64, .addr_mode = .literal }
+        corpus.append a64/Instruction{ .op = .stp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = -16, .addr_mode = .pre }
+        corpus.append a64/Instruction{ .op = .ldp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = 16, .addr_mode = .post }
+        corpus.append a64/Instruction{ .op = .stp_fp, .rd = .d8, .rm = .d9, .rn = .sp, .imm = 32, .addr_mode = .signed_off }
+        corpus.append a64/Instruction{ .op = .ldp_fp, .rd = .q0, .rm = .q1, .rn = .x0, .imm = 32, .addr_mode = .signed_off }
+        corpus.append a64/Instruction{ .op = .ldr, .rd = .x0, .rn = .x1, .imm = 24, .addr_mode = .uoff }
+        corpus.append a64/Instruction{ .op = .str, .rd = .w2, .rn = .sp, .imm = 12, .addr_mode = .uoff }
+        corpus.append a64/Instruction{ .op = .ldrb, .rd = .w3, .rn = .x4, .imm = 5, .addr_mode = .uoff }
+        corpus.append a64/Instruction{ .op = .ldrsb, .rd = .x5, .rn = .x6, .imm = 1, .addr_mode = .uoff }
+        corpus.append a64/Instruction{ .op = .ldrsw, .rd = .x7, .rn = .x8, .imm = 8, .addr_mode = .uoff }
+        corpus.append a64/Instruction{ .op = .ldr, .rd = .x9, .rn = .x10, .imm = 8, .addr_mode = .pre }
+        corpus.append a64/Instruction{ .op = .str, .rd = .x11, .rn = .x12, .imm = -8, .addr_mode = .post }
+        corpus.append a64/Instruction{ .op = .ldur, .rd = .x0, .rn = .x29, .imm = -16, .addr_mode = .unscaled }
+        corpus.append a64/Instruction{ .op = .stur, .rd = .w1, .rn = .x29, .imm = -4, .addr_mode = .unscaled }
+        corpus.append a64/Instruction{ .op = .ldr, .rd = .x2, .rn = .x3, .rm = .x4, .extend = .uxtx, .addr_mode = .reg_off, .flags = 1 }
+        corpus.append a64/Instruction{ .op = .ldr_fp, .rd = .d0, .rn = .x1, .imm = 16, .addr_mode = .uoff }
+        corpus.append a64/Instruction{ .op = .str_fp, .rd = .q2, .rn = .x3, .imm = 32, .addr_mode = .uoff }
+
+        ;; Exclusives & LSE Atomics
+        corpus.append a64/Instruction{ .op = .ldaxr, .rd = .x0, .rn = .x1 }
+        corpus.append a64/Instruction{ .op = .stlxr, .rd = .x2, .rm = .w3, .rn = .x1 }
+        corpus.append a64/Instruction{ .op = .ldar, .rd = .x4, .rn = .x5 }
+        corpus.append a64/Instruction{ .op = .stlr, .rd = .w6, .rn = .x7 }
+        corpus.append a64/Instruction{ .op = .casal, .rd = .x0, .rm = .x1, .rn = .x2 }
+        corpus.append a64/Instruction{ .op = .swpal, .rd = .x3, .rm = .x4, .rn = .x5 }
+        corpus.append a64/Instruction{ .op = .ldaddal, .rd = .x1, .rm = .x0, .rn = .x2 }
+        corpus.append a64/Instruction{ .op = .ldclrl, .rd = .w3, .rm = .w4, .rn = .x5 }
+        corpus.append a64/Instruction{ .op = .ldeor, .rd = .x6, .rm = .x7, .rn = .x8 }
+        corpus.append a64/Instruction{ .op = .ldsetal, .rd = .x9, .rm = .x10, .rn = .x11 }
+
+        ;; Data processing - Register
+        corpus.append (a64/Instruction.movReg .x0 .x1)
+        corpus.append a64/Instruction{ .op = .add_reg, .rd = .x0, .rn = .x1, .rm = .x2, .shift = .lsl, .imm2 = 3 }
+        corpus.append a64/Instruction{ .op = .sub_ext, .rd = .x3, .rn = .sp, .rm = .w4, .extend = .sxtw, .imm2 = 2 }
+        corpus.append a64/Instruction{ .op = .adc, .rd = .x5, .rn = .x6, .rm = .x7 }
+        corpus.append a64/Instruction{ .op = .ccmp_imm, .rn = .x0, .imm = 5, .imm2 = 4, .cond = .ne }
+        corpus.append a64/Instruction{ .op = .csel, .rd = .x0, .rn = .x1, .rm = .x2, .cond = .ge }
+        corpus.append (a64/Instruction.cset .w3 .eq)
+        corpus.append a64/Instruction{ .op = .rbit, .rd = .x0, .rn = .x1 }
+        corpus.append a64/Instruction{ .op = .rev, .rd = .x2, .rn = .x3 }
+        corpus.append a64/Instruction{ .op = .clz, .rd = .x4, .rn = .x5 }
+        corpus.append a64/Instruction{ .op = .udiv, .rd = .x6, .rn = .x7, .rm = .x8 }
+        corpus.append a64/Instruction{ .op = .sdiv, .rd = .w9, .rn = .w10, .rm = .w11 }
+        corpus.append a64/Instruction{ .op = .lslv, .rd = .x0, .rn = .x1, .rm = .x2 }
+        corpus.append a64/Instruction{ .op = .crc32x, .rd = .w0, .rn = .w1, .rm = .x2 }
+        corpus.append (a64/Instruction.mul .x0 .x1 .x2)
+        corpus.append a64/Instruction{ .op = .madd, .rd = .x3, .rn = .x4, .rm = .x5, .ra = .x6 }
+        corpus.append a64/Instruction{ .op = .smulh, .rd = .x7, .rn = .x8, .rm = .x9 }
+        corpus.append a64/Instruction{ .op = .umulh, .rd = .x10, .rn = .x11, .rm = .x12 }
+
+        ;; Scalar Floating-Point
+        corpus.append a64/Instruction{ .op = .fmov_reg, .rd = .d0, .rn = .d1 }
+        corpus.append a64/Instruction{ .op = .fmov_gp_to_fp, .rd = .d2, .rn = .x0 }
+        corpus.append a64/Instruction{ .op = .fmov_fp_to_gp, .rd = .w1, .rn = .s3 }
+        corpus.append a64/Instruction{ .op = .fmov_imm, .rd = .d4, .imm = 0x70 }
+        corpus.append a64/Instruction{ .op = .fabs, .rd = .s0, .rn = .s1 }
+        corpus.append a64/Instruction{ .op = .fsqrt, .rd = .d2, .rn = .d3 }
+        corpus.append a64/Instruction{ .op = .fcvt, .rd = .d0, .rn = .s1 }
+        corpus.append a64/Instruction{ .op = .fadd, .rd = .d0, .rn = .d1, .rm = .d2 }
+        corpus.append a64/Instruction{ .op = .fsub, .rd = .s3, .rn = .s4, .rm = .s5 }
+        corpus.append a64/Instruction{ .op = .fmul, .rd = .d6, .rn = .d7, .rm = .d8 }
+        corpus.append a64/Instruction{ .op = .fdiv, .rd = .d9, .rn = .d10, .rm = .d11 }
+        corpus.append a64/Instruction{ .op = .fmadd, .rd = .d0, .rn = .d1, .rm = .d2, .ra = .d3 }
+        corpus.append a64/Instruction{ .op = .fcmp, .rn = .d0, .rm = .d1 }
+        corpus.append a64/Instruction{ .op = .fcmp_zero, .rn = .s2 }
+        corpus.append a64/Instruction{ .op = .fcsel, .rd = .d0, .rn = .d1, .rm = .d2, .cond = .gt }
+        corpus.append a64/Instruction{ .op = .scvtf, .rd = .d0, .rn = .x1 }
+        corpus.append a64/Instruction{ .op = .fcvtzs, .rd = .x2, .rn = .d3 }
+
+        ;; AdvSIMD / NEON Vector
+        corpus.append a64/Instruction{ .op = .dup_gen, .rd = .v0, .rn = .w1, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .umov, .rd = .x0, .rn = .v1, .arr = .d2, .imm2 = 1 }
+        corpus.append a64/Instruction{ .op = .ins_gen, .rd = .v2, .rn = .w3, .arr = .s4, .imm2 = 2 }
+        corpus.append a64/Instruction{ .op = .add_vec, .rd = .v0, .rn = .v1, .rm = .v2, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .sub_vec, .rd = .v3, .rn = .v4, .rm = .v5, .arr = .d2 }
+        corpus.append a64/Instruction{ .op = .mul_vec, .rd = .v6, .rn = .v7, .rm = .v8, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .and_vec, .rd = .v0, .rn = .v1, .rm = .v2, .arr = .b16 }
+        corpus.append a64/Instruction{ .op = .eor_vec, .rd = .v3, .rn = .v4, .rm = .v5, .arr = .b16 }
+        corpus.append a64/Instruction{ .op = .fadd_vec, .rd = .v0, .rn = .v1, .rm = .v2, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .fmul_vec, .rd = .v3, .rn = .v4, .rm = .v5, .arr = .d2 }
+        corpus.append a64/Instruction{ .op = .fsqrt_vec, .rd = .v6, .rn = .v7, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .cnt_vec, .rd = .v8, .rn = .v9, .arr = .b16 }
+        corpus.append a64/Instruction{ .op = .addv_vec, .rd = .s0, .rn = .v1, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .zip1_vec, .rd = .v2, .rn = .v3, .rm = .v4, .arr = .s4 }
+        corpus.append a64/Instruction{ .op = .ext_vec, .rd = .v5, .rn = .v6, .rm = .v7, .arr = .b16, .imm = 4 }
+
+        bin = local (/mem/ArrayList R U8).empty
+        defer bin.deinit ()
+        mc_in = local (/mem/ArrayList R U8).empty
+        defer mc_in.deinit ()
+        want_mns = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        defer do
+            wsl = want_mns.slice ()
+            k = local USize 0
+            while k < wsl.len.
+                wsl[k].deinit ()
+                k <- k + 1
+            want_mns.deinit ()
+
+        csl = corpus.slice ()
+        i = local USize 0
+        while i < csl.len.
+            ix = csl[i]
+            match a64/encode ix.
+                .error _ => /ctrl/fail 'DiffA64 "corpus aarch64 instruction failed to encode"
+                .okay w => do
+                    wb = local [U8 0] ** 4
+                    /bits/writeLeU32 wb[0 ..< 4] 0 w
+                    bin.appendSlice wb[0 ..< 4]
+                    appendHexBytesForLlvmMc @mc_in wb[0 ..< 4]
+                    match a64/decode w.
+                        .error _ => /ctrl/fail 'DiffA64 "corpus aarch64 instruction failed self-decode"
+                        .okay dec_ix => when dec_ix != ix.
+                            /ctrl/fail 'DiffA64 "corpus aarch64 self round-trip mismatch"
+                    fbuf = local [U8 0] ** 128
+                    fn_len = a64/formatToSlice fbuf[0 ..< 128] ix a64/FormatOptions{}
+                    mw = firstWord fbuf[0 ..< fn_len]
+                    owned = local (/mem/ArrayList R U8).empty
+                    owned.appendSlice mw
+                    want_mns.append owned
+            i <- i + 1
+
+        bin_path = /fs/pathJoin R tmp_dir "aarch64_corpus.bin"
+        defer when bin_path.len > 0. /mem/free bin_path
+        /fs/writeBytes R bin_path (bin.slice ())
+
+        ;; Oracle 1: GNU aarch64-linux-gnu-objdump -D -b binary -m aarch64
+        when hasTool R "aarch64-linux-gnu-objdump".
+            cmd = local (/process/Command R).init "aarch64-linux-gnu-objdump"
+            defer cmd.deinit ()
+            cmd.arg "-D"
+            cmd.arg "-b"
+            cmd.arg "binary"
+            cmd.arg "-m"
+            cmd.arg "aarch64"
+            cmd.arg bin_path
+            cap = local cmd.runCaptureExt ()
+            defer cap.deinit ()
+            when cap.exit_code != 0. /ctrl/fail 'DiffA64 "aarch64-linux-gnu-objdump failed"
+            when /str/contains cap.stdout ".inst" or /str/contains cap.stdout "undefined".
+                /io/stderr.writeAll cap.stdout
+                /ctrl/fail 'DiffA64 "aarch64-linux-gnu-objdump reported undefined/.inst"
+
+            matched = local USize 0
+            pos = local USize 0
+            out_s = cap.stdout
+            wsl = want_mns.slice ()
+            while pos < out_s.len.
+                end = local USize pos
+                while end < out_s.len and out_s[end] != '\n'. end <- end + 1
+                line = out_s[pos ..< end]
+                when extractObjdumpMnemonic line is val mn_raw.
+                    when matched < wsl.len.
+                        want_mn = wsl[matched].slice ()
+                        unless a64MnemonicEql mn_raw want_mn.
+                            /io/stderr.writeAll "aarch64 objdump mnemonic mismatch at #"
+                            /io/stderr.printVal matched
+                            /io/stderr.writeAll ": want="
+                            /io/stderr.writeAll want_mn
+                            /io/stderr.writeAll " got="
+                            /io/stderr.println mn_raw
+                            /ctrl/fail 'DiffA64 "aarch64 GNU objdump mnemonic mismatch"
+                    matched <- matched + 1
+                pos <- if end < out_s.len. end + 1 else out_s.len
+            when matched != csl.len. /ctrl/fail 'DiffA64 "aarch64 GNU objdump instruction count mismatch"
+            /io/stdout.writeAll "  [aarch64] GNU aarch64-linux-gnu-objdump forward oracle PASS ("
+            /io/stdout.printVal matched
+            /io/stdout.println " instructions)"
+
+        ;; Oracle 2: LLVM llvm-mc -disassemble -triple=aarch64
+        when hasTool R "llvm-mc".
+            mc_path = /fs/pathJoin R tmp_dir "aarch64_mc.hex"
+            defer when mc_path.len > 0. /mem/free mc_path
+            /fs/writeBytes R mc_path (mc_in.slice ())
+
+            cmd = local (/process/Command R).init "llvm-mc"
+            defer cmd.deinit ()
+            cmd.arg "-disassemble"
+            cmd.arg "-triple=aarch64"
+            cmd.arg "-mattr=+lse,+crc,+bti"
+            cmd.arg mc_path
+            cap = local cmd.runCaptureExt ()
+            defer cap.deinit ()
+            when cap.exit_code != 0 or /str/contains cap.stderr "invalid instruction".
+                when cap.stderr.len > 0. /io/stderr.writeAll cap.stderr
+                /ctrl/fail 'DiffA64 "llvm-mc failed on aarch64 corpus"
+            matched = local USize 0
+            pos = local USize 0
+            out_s = cap.stdout
+            wsl = want_mns.slice ()
+            while pos < out_s.len.
+                end = local USize pos
+                while end < out_s.len and out_s[end] != '\n'. end <- end + 1
+                line = out_s[pos ..< end]
+                w = firstWord line
+                when w.len > 0 and w[0] != '.' and w[0] != '/'.
+                    when matched < wsl.len.
+                        want_mn = wsl[matched].slice ()
+                        unless a64MnemonicEql w want_mn.
+                            /io/stderr.writeAll "aarch64 llvm-mc mnemonic mismatch at #"
+                            /io/stderr.printVal matched
+                            /io/stderr.writeAll ": want="
+                            /io/stderr.writeAll want_mn
+                            /io/stderr.writeAll " got="
+                            /io/stderr.println w
+                            /ctrl/fail 'DiffA64 "aarch64 llvm-mc mnemonic mismatch"
+                    matched <- matched + 1
+                pos <- if end < out_s.len. end + 1 else out_s.len
+            when matched != csl.len. /ctrl/fail 'DiffA64 "aarch64 llvm-mc instruction count mismatch"
+            /io/stdout.writeAll "  [aarch64] LLVM llvm-mc forward oracle PASS ("
+            /io/stdout.printVal matched
+            /io/stdout.println " instructions)"
+
+private verifyA64Reverse = fun R: Region, tmp_dir: ptr $Rt slice U8 -> ()
+    with [
+        /mem/Read Rt
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /fs/FsRead R
+        /fs/FsWrite R
+        /process/Process R
+        /host/Interop
+        /ctrl/Err
+    ].
+        unless hasTool R "aarch64-linux-gnu-as" and hasTool R "aarch64-linux-gnu-objcopy". return
+
+        asm_src = ".text\nstp x29, x30, [sp, #-16]!\nmov x29, sp\nadd x0, x0, x1\nsub x2, x2, #42\nmul x0, x0, x2\ncmp x0, #0\ncset w3, ne\nb.eq 1f\nldaddal x1, x0, [x4]\nfadd d0, d1, d2\nfadd v0.4s, v1.4s, v2.4s\ndmb ish\n1:\nldp x29, x30, [sp], #16\nret\n"
+        s_path = /fs/pathJoin R tmp_dir "a64_rev.s"
+        defer when s_path.len > 0. /mem/free s_path
+        o_path = /fs/pathJoin R tmp_dir "a64_rev.o"
+        defer when o_path.len > 0. /mem/free o_path
+        b_path = /fs/pathJoin R tmp_dir "a64_rev.bin"
+        defer when b_path.len > 0. /mem/free b_path
+        /fs/writeBytes R s_path asm_src
+
+        cas = local (/process/Command R).init "aarch64-linux-gnu-as"
+        defer cas.deinit ()
+        cas.arg "-march=armv8.2-a+lse+crc"
+        cas.arg "-o"
+        cas.arg o_path
+        cas.arg s_path
+        c1 = local cas.runCaptureExt ()
+        defer c1.deinit ()
+        when c1.exit_code != 0. /ctrl/fail 'DiffA64Rev "aarch64-linux-gnu-as failed"
+
+        coc = local (/process/Command R).init "aarch64-linux-gnu-objcopy"
+        defer coc.deinit ()
+        coc.arg "-O"
+        coc.arg "binary"
+        coc.arg "-j"
+        coc.arg ".text"
+        coc.arg o_path
+        coc.arg b_path
+        c2 = local coc.runCaptureExt ()
+        defer c2.deinit ()
+        when c2.exit_code != 0. /ctrl/fail 'DiffA64Rev "aarch64-linux-gnu-objcopy failed"
+
+        code = /fs/readFile R b_path
+        defer when code.len > 0. /mem/free code
+
+        dis = local a64/disassembler code 0x10000
+        cnt = local USize 0
+        while dis.next () is val res.
+            match res.
+                .error _ => /ctrl/fail 'DiffA64Rev "failed to decode aarch64-linux-gnu-as instruction"
+                .okay item => do
+                    match a64/encode item.inst.
+                        .error _ => /ctrl/fail 'DiffA64Rev "failed to re-encode aarch64-linux-gnu-as instruction"
+                        .okay w2 => when w2 != item.word.
+                            /ctrl/fail 'DiffA64Rev "aarch64 reverse oracle exact 32-bit word mismatch"
+                    cnt <- cnt + 1
+        when cnt != 14. /ctrl/fail 'DiffA64Rev "unexpected decoded instruction count from aarch64-linux-gnu-as"
+        /io/stdout.writeAll "  [aarch64] GNU aarch64-linux-gnu-as reverse oracle PASS ("
+        /io/stdout.printVal cnt
+        /io/stdout.println " instructions)"
+
+public main = fun () -> () with [/host/Interop].
+    :'Work do
+        do
+            (/mem/systemAllocator 'Work).run. fun ().
+                (/fs/hostFsRead 'Work).run. fun ().
+                    (/fs/hostFsWrite 'Work).run. fun ().
+                        (/process/hostProcess 'Work).run. fun ().
+                            tmp_dir : ptr 'Constant slice U8 = if /host/argsCount () > 0.
+                                /host/arg 0
+                            else
+                                "tess-out/tmp/diff_oracle"
+                            /fs/mkdir 'Work tmp_dir
+                            verifyX86Forward 'Work tmp_dir
+                            verifyX86Reverse 'Work tmp_dir
+                            verifyA64Forward 'Work tmp_dir
+                            verifyA64Reverse 'Work tmp_dir
+        where
+            /ctrl/Unwind err => do
+                /io/stderr.writeAll "diff_oracle error: "
+                /io/stderr.println err.msg
+                /host/exit 1

@@ -1,0 +1,333 @@
+;;; Standalone C11 static/shared library facade (`libx86_64`) with zero dynamic allocations.
+
+reg = ~/x86_64/reg
+inst = ~/x86_64/inst
+tbl = ~/x86_64/table
+enc = ~/x86_64/encode
+dec = ~/x86_64/decode
+fmt = ~/x86_64/format
+
+private lib_version = "0.1.0"
+
+private sliceFromC = fun p: opt ptr 'C buffer U8, len: USize -> ptr 'C slice U8.
+    if p is val ptr_v, len > 0.
+        /unsafe/eraseAction ptr_v[0 ..< len]
+    else
+        /mem/emptySlice 'C U8
+
+private castInstPtr = fun raw: ptr 'C Opaque -> ptr 'C inst/Instruction.
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C inst/Instruction) raw)
+
+private optsFromFlags = fun rip: U64, inst_len: U8, flags: U32 -> inst/FormatOptions.
+    inst/FormatOptions{
+        .syntax = if flags band 1 != 0. .att else .intel
+        .rip = if flags band 2 != 0. rip else null
+        .inst_len = inst_len
+        .hex_prefix = flags band 4 == 0
+        .uppercase_hex = flags band 8 != 0
+    }
+
+;;; Returns the NUL-terminated library version string.
+public x86_64_version = external "c"/"x86_64_version"
+    fun () -> ptr 'Constant buffer U8.
+        lib_version.ptr
+
+;;; Returns the required byte size for a caller-allocated `x86_64` instruction buffer.
+public x86_64_inst_size = external "c"/"x86_64_inst_size"
+    fun () -> USize.
+        /refl/sizeOf inst/Instruction
+
+;;; Returns the required byte alignment for a caller-allocated `x86_64` instruction buffer.
+public x86_64_inst_align = external "c"/"x86_64_inst_align"
+    fun () -> USize.
+        USize (/refl/alignOf inst/Instruction)
+
+;;; Resets an instruction buffer to a clean zero-operand `nop`.
+public x86_64_inst_reset = external "c"/"x86_64_inst_reset"
+    fun out_inst: opt ptr 'C Opaque -> () with [/mem/Write 'C].
+        when out_inst is val raw.
+            p = castInstPtr raw
+            p.* <- inst/Instruction{}
+
+;;; Decodes one `x86_64` instruction from `bytes[0..len]` into `out_inst`.
+;;; Returns consumed byte count (`1..15`) on success, or a negative error code on failure.
+public x86_64_decode = external "c"/"x86_64_decode"
+    fun bytes: opt ptr 'C buffer U8, len: USize, out_inst: opt ptr 'C Opaque -> I32
+    with [/mem/ReadWrite 'C].
+        raw = out_inst orelse return -100
+        sl = sliceFromC bytes len
+        match dec/decode sl.
+            .okay dr => do
+                p = castInstPtr raw
+                p.* <- dr.inst
+                I32 dr.len
+            .error e => -(I32 (U8 e))
+
+;;; Encodes `ix` into `out_buf[0..out_cap]`.
+;;; Returns encoded byte count (`1..15`) on success, or a negative error code on failure.
+public x86_64_encode = external "c"/"x86_64_encode"
+    fun ix_ptr: opt ptr 'C Opaque, out_buf: opt ptr 'C buffer U8, out_cap: USize -> I32
+    with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return -100
+        p = castInstPtr raw
+        dst = sliceFromC out_buf out_cap
+        match enc/encodeInto dst (p.*).
+            .okay n => I32 n
+            .error e => -(I32 (U8 e))
+
+;;; Formats `ix` into NUL-terminated UTF-8 text inside `out_buf[0..out_cap]`.
+;;; `flags`: bit 0 = AT&T syntax, bit 1 = resolve rel targets with `rip`, bit 2 = omit `0x`, bit 3 = uppercase hex.
+;;; Returns number of bytes written (excluding NUL), or negative on invalid pointer.
+public x86_64_format = external "c"/"x86_64_format"
+    fun
+        ix_ptr: opt ptr 'C Opaque
+        rip: U64
+        inst_len: U8
+        flags: U32
+        out_buf: opt ptr 'C buffer U8
+        out_cap: USize
+    -> I32 with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return -100
+        p = castInstPtr raw
+        opts = optsFromFlags rip inst_len flags
+        when out_buf is null or out_cap == 0. return 0
+        dst = sliceFromC out_buf out_cap
+        cap_text = out_cap - 1
+        written = fmt/formatToSlice dst[0 ..< cap_text] p.* opts
+        dst[written] <- 0
+        /instr/castWrap I32 written
+
+;;; Decodes and formats a single `x86_64` instruction in one call.
+;;; Returns consumed byte count (`1..15`) on success, or negative error code on failure.
+public x86_64_disasm_one = external "c"/"x86_64_disasm_one"
+    fun
+        bytes: opt ptr 'C buffer U8
+        len: USize
+        rip: U64
+        flags: U32
+        out_buf: opt ptr 'C buffer U8
+        out_cap: USize
+        out_text_len: opt ptr 'C Opaque
+    -> I32 with [/mem/ReadWrite 'C].
+        sl = sliceFromC bytes len
+        match dec/decode sl.
+            .error e => -(I32 (U8 e))
+            .okay dr => do
+                opts = optsFromFlags rip dr.len flags
+                written = local USize 0
+                when out_buf != null and out_cap > 0.
+                    dst = sliceFromC out_buf out_cap
+                    cap_text = out_cap - 1
+                    w = fmt/formatToSlice dst[0 ..< cap_text] dr.inst opts
+                    dst[w] <- 0
+                    written <- w
+                when out_text_len is val lp_raw.
+                    lp = /unsafe/eraseAction (/refl/bitCast (ptr 'C USize) lp_raw)
+                    lp.* <- written
+                I32 dr.len
+
+;;; Returns the numeric `Tag` discriminant of `ix`.
+public x86_64_inst_tag = external "c"/"x86_64_inst_tag"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        inst/tagToRaw p.tag
+
+;;; Sets the numeric `Tag` discriminant of `ix`.
+public x86_64_inst_set_tag = external "c"/"x86_64_inst_set_tag"
+    fun ix_ptr: opt ptr 'C Opaque, tag: U16 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        t = inst/tagFromRaw tag orelse return false
+        p = castInstPtr raw
+        p.tag <- t
+        true
+
+;;; Returns the NUL-terminated mnemonic name for `tag`.
+public x86_64_tag_name = external "c"/"x86_64_tag_name"
+    fun tag: U16 -> ptr 'Constant buffer U8.
+        if inst/tagFromRaw tag is val t.
+            (tbl/tagName t).ptr
+        else
+            "invalid".ptr
+
+;;; Returns the NUL-terminated architectural register name for `reg_id`.
+public x86_64_reg_name = external "c"/"x86_64_reg_name"
+    fun reg_id: U8 -> ptr 'Constant buffer U8.
+        if reg/regFromRaw reg_id is val r.
+            (reg/regName r).ptr
+        else
+            "invalid".ptr
+
+;;; Returns the legacy prefix bitmask of `ix`.
+public x86_64_inst_prefixes = external "c"/"x86_64_inst_prefixes"
+    fun ix_ptr: opt ptr 'C Opaque -> U16 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        p.prefixes
+
+;;; Sets the legacy prefix bitmask of `ix`.
+public x86_64_inst_set_prefixes = external "c"/"x86_64_inst_set_prefixes"
+    fun ix_ptr: opt ptr 'C Opaque, pfx: U16 -> () with [/mem/ReadWrite 'C].
+        when ix_ptr is val raw.
+            p = castInstPtr raw
+            p.prefixes <- pfx
+
+;;; Returns the active operand count (`0..4`) of `ix`.
+public x86_64_inst_operand_count = external "c"/"x86_64_inst_operand_count"
+    fun ix_ptr: opt ptr 'C Opaque -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        p.op_count
+
+;;; Returns the `OperandKind` (`0=none, 1=reg, 2=mem, 3=imm, 4=rel`) of operand `idx`.
+public x86_64_inst_operand_kind = external "c"/"x86_64_inst_operand_kind"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0
+        U8 (p.ops[USize idx].kind ())
+
+;;; Returns the raw `Register` discriminant of a register operand (`0xFF` if not a register).
+public x86_64_inst_operand_reg = external "c"/"x86_64_inst_operand_reg"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0xFF
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0xFF
+        match p.ops[USize idx].
+            .reg r => reg/regToRaw r
+            _ => 0xFF
+
+;;; Returns the signed 64-bit immediate value of an immediate operand (`0` otherwise).
+public x86_64_inst_operand_imm = external "c"/"x86_64_inst_operand_imm"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> I64 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0
+        match p.ops[USize idx].
+            .imm v => v
+            _ => 0
+
+;;; Returns the signed 32-bit relative offset of a relative branch operand (`0` otherwise).
+public x86_64_inst_operand_rel = external "c"/"x86_64_inst_operand_rel"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> I32 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0
+        match p.ops[USize idx].
+            .rel v => v
+            _ => 0
+
+;;; Returns the base register raw ID of a memory operand (`0xFF` if absent or non-memory).
+public x86_64_inst_operand_mem_base = external "c"/"x86_64_inst_operand_mem_base"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0xFF
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0xFF
+        match p.ops[USize idx].
+            .mem m => if m.base is val b. reg/regToRaw b else 0xFF
+            _ => 0xFF
+
+;;; Returns the index register raw ID of a memory operand (`0xFF` if absent or non-memory).
+public x86_64_inst_operand_mem_index = external "c"/"x86_64_inst_operand_mem_index"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0xFF
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0xFF
+        match p.ops[USize idx].
+            .mem m => if m.index is val i. reg/regToRaw i else 0xFF
+            _ => 0xFF
+
+;;; Returns the scale multiplier (`1`, `2`, `4`, or `8`) of a memory operand (`0` if non-memory).
+public x86_64_inst_operand_mem_scale = external "c"/"x86_64_inst_operand_mem_scale"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0
+        match p.ops[USize idx].
+            .mem m => m.scale
+            _ => 0
+
+;;; Returns the signed 32-bit displacement of a memory operand (`0` if non-memory).
+public x86_64_inst_operand_mem_disp = external "c"/"x86_64_inst_operand_mem_disp"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> I32 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0
+        match p.ops[USize idx].
+            .mem m => m.disp
+            _ => 0
+
+;;; Returns the `MemSize` discriminant of a memory operand (`0` if unsized or non-memory).
+public x86_64_inst_operand_mem_size = external "c"/"x86_64_inst_operand_mem_size"
+    fun ix_ptr: opt ptr 'C Opaque, idx: U8 -> U8 with [/mem/Read 'C].
+        raw = ix_ptr orelse return 0
+        p = castInstPtr raw
+        when idx >= p.op_count or idx >= 4. return 0
+        match p.ops[USize idx].
+            .mem m => U8 m.size
+            _ => 0
+
+;;; Appends a register operand to `ix`.
+public x86_64_inst_add_reg = external "c"/"x86_64_inst_add_reg"
+    fun ix_ptr: opt ptr 'C Opaque, reg_id: U8 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        r = reg/regFromRaw reg_id orelse return false
+        p = castInstPtr raw
+        when p.op_count >= 4. return false
+        p.ops[USize p.op_count] <- inst/Operand{ .reg = r }
+        p.op_count <- p.op_count + 1
+        true
+
+;;; Appends an immediate operand to `ix`.
+public x86_64_inst_add_imm = external "c"/"x86_64_inst_add_imm"
+    fun ix_ptr: opt ptr 'C Opaque, imm: I64 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        p = castInstPtr raw
+        when p.op_count >= 4. return false
+        p.ops[USize p.op_count] <- inst/Operand{ .imm = imm }
+        p.op_count <- p.op_count + 1
+        true
+
+;;; Appends a relative branch offset operand to `ix`.
+public x86_64_inst_add_rel = external "c"/"x86_64_inst_add_rel"
+    fun ix_ptr: opt ptr 'C Opaque, rel: I32 -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        p = castInstPtr raw
+        when p.op_count >= 4. return false
+        p.ops[USize p.op_count] <- inst/Operand{ .rel = rel }
+        p.op_count <- p.op_count + 1
+        true
+
+;;; Appends a memory operand to `ix` (`0xFF` for absent `base`, `index`, or `seg`).
+public x86_64_inst_add_mem = external "c"/"x86_64_inst_add_mem"
+    fun
+        ix_ptr: opt ptr 'C Opaque
+        size: U8
+        base: U8
+        index: U8
+        scale: U8
+        disp: I32
+        seg: U8
+        addr32: Bool
+    -> Bool with [/mem/ReadWrite 'C].
+        raw = ix_ptr orelse return false
+        when size > 5. return false
+        p = castInstPtr raw
+        when p.op_count >= 4. return false
+        base_opt : opt reg/Register = if base == 0xFF. null else reg/regFromRaw base orelse return false
+        idx_opt : opt reg/Register = if index == 0xFF. null else reg/regFromRaw index orelse return false
+        seg_opt : opt reg/Register = if seg == 0xFF. null else reg/regFromRaw seg orelse return false
+        msz : inst/MemSize = /unsafe/eraseAction (/refl/bitCast inst/MemSize size)
+        p.ops[USize p.op_count] <- inst/Operand{
+            .mem = inst/Mem{
+                .base = base_opt
+                .index = idx_opt
+                .scale = scale
+                .disp = disp
+                .seg = seg_opt
+                .size = msz
+                .addr_size_32 = addr32
+            }
+        }
+        p.op_count <- p.op_count + 1
+        true

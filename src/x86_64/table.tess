@@ -1,0 +1,867 @@
+;;; Single-source-of-truth `x86_64` instruction encoding/decoding table and mnemonic names.
+
+inst = ~/x86_64/inst
+
+;;; Opcode escape map (legacy or VEX-implied).
+public OpcodeMap = enum [/attr/backing U8] {
+    .legacy = 0
+    .m0f = 1
+    .m0f38 = 2
+    .m0f3a = 3
+    .vex_0f = 4
+    .vex_0f38 = 5
+    .vex_0f3a = 6
+}
+
+;;; Mandatory prefix requirement (maps to VEX `pp` for VEX entries).
+public MandPfx = enum [/attr/backing U8] {
+    .none = 0
+    .np = 1
+    .p66 = 2
+    .pf3 = 3
+    .pf2 = 4
+}
+
+;;; Operand-size / REX.W scaling mode.
+public SizeMode = enum [/attr/backing U8] {
+    .fixed = 0
+    .scalable = 1
+    .scale_32_64 = 2
+    .w0 = 3
+    .w1 = 4
+    .w16 = 5
+    .def64 = 6
+    .def64_only = 7
+}
+
+;;; Mapping from `Instruction.ops` to wire fields (ModRM, opcode `+rd`, VEX `vvvv`, imm/rel).
+public OpEn = enum [/attr/backing U8] {
+    .zo = 0
+    .o = 1
+    .oi = 2
+    .i_acc = 3
+    .i0 = 4
+    .d = 5
+    .mr = 6
+    .rm = 7
+    .mi = 8
+    .m = 9
+    .m1 = 10
+    .mc = 11
+    .rmi = 12
+    .mri = 13
+    .mrc = 14
+    .ii = 15
+    .rvm = 16
+    .rmv = 17
+    .vm = 18
+    .rm_vex_i = 19
+    .xchg_o = 20
+}
+
+;;; Abstract operand constraint shared by encoder matching and decoder extraction.
+public OpSpec = enum [/attr/backing U8] {
+    .none = 0
+    .r8 = 1
+    .r16 = 2
+    .r32 = 3
+    .r64 = 4
+    .r_v = 5
+    .r_32_64 = 6
+    .rm8 = 7
+    .rm16 = 8
+    .rm32 = 9
+    .rm64 = 10
+    .rm_v = 11
+    .rm_32_64 = 12
+    .m_only = 13
+    .m32 = 14
+    .m64 = 15
+    .m128 = 16
+    .xmm = 17
+    .xmm_m16 = 18
+    .xmm_m32 = 19
+    .xmm_m64 = 20
+    .xmm_m128 = 21
+    .xmm_reg = 22
+    .imm8 = 23
+    .imm8s = 24
+    .imm16 = 25
+    .imm32 = 26
+    .imm32s = 27
+    .imm_v = 28
+    .imm64 = 29
+    .rel8 = 30
+    .rel32 = 31
+    .fix_al = 32
+    .fix_ax_v = 33
+    .fix_cl = 34
+    .fix_imm1 = 35
+    .rm_def64 = 36
+    .r_def64 = 37
+    .r32_m8 = 38
+    .r32_m16 = 39
+    .m16 = 40
+    .m_v = 41
+}
+
+;;; Encoding descriptor flags.
+public F_NONE : U16 = 0
+public F_LOCKABLE : U16 = 1 bshl 0
+public F_REPABLE : U16 = 1 bshl 1
+public F_REPNEABLE : U16 = 1 bshl 2
+public F_PLUS_RD : U16 = 1 bshl 3
+public F_RM_MEM_ONLY : U16 = 1 bshl 4
+public F_RM_REG_ONLY : U16 = 1 bshl 5
+public F_EXACT_MODRM : U16 = 1 bshl 6
+public F_DECODE_ONLY : U16 = 1 bshl 7
+public F_NO_66 : U16 = 1 bshl 8
+
+public EXT_NONE : U8 = 0xff
+
+;;; Declarative encoding/decoding specification for a single x86_64 instruction form.
+public EncodingDesc = struct {
+    .tag: inst/Tag = .nop
+    .op_en: OpEn = .zo
+    .map: OpcodeMap = .legacy
+    .mand: MandPfx = .none
+    .opcode: U8 = 0x90
+    .ext: U8 = EXT_NONE
+    .size: SizeMode = .fixed
+    .op0: OpSpec = .none
+    .op1: OpSpec = .none
+    .op2: OpSpec = .none
+    .flags: U16 = F_NONE
+}
+
+;;; Returns the number of explicit operands declared by `desc`.
+public descOpCount = fun d: EncodingDesc -> U8.
+    if d.op0 == .none. 0
+    else if d.op1 == .none. 1
+    else if d.op2 == .none. 2
+    else 3
+
+;;; Returns `true` when `desc` uses a VEX prefix.
+public descIsVex = fun d: EncodingDesc -> Bool.
+    match d.map.
+        .vex_0f | .vex_0f38 | .vex_0f3a => true
+        _ => false
+
+;;; Returns `true` when `desc` requires a ModRM byte.
+public descHasModRm = fun d: EncodingDesc -> Bool.
+    if d.flags band F_EXACT_MODRM != 0. true
+    else
+        match d.op_en.
+            .mr | .rm | .mi | .m | .m1 | .mc | .rmi | .mri | .mrc | .rvm | .rmv | .vm | .rm_vex_i => true
+            _ => false
+
+private mk = fun
+    tag: inst/Tag
+    op_en: OpEn
+    map: OpcodeMap
+    mand: MandPfx
+    opcode: U8
+    ext: U8
+    size: SizeMode
+    op0: OpSpec
+    op1: OpSpec
+    op2: OpSpec
+    flags: U16
+-> EncodingDesc.
+    EncodingDesc{
+        .tag = tag
+        .op_en = op_en
+        .map = map
+        .mand = mand
+        .opcode = opcode
+        .ext = ext
+        .size = size
+        .op0 = op0
+        .op1 = op1
+        .op2 = op2
+        .flags = flags
+    }
+
+;;; Canonical lowercase Intel mnemonic names indexed by `Tag`.
+public tag_names : array 352 (ptr 'Constant slice U8) = [
+    ;; Data movement, conversion & stack (0..20)
+    "mov", "movabs", "movzx", "movsx", "movsxd", "lea", "xchg", "bswap"
+    "movbe", "push", "pop", "pushf", "popf", "enter", "leave", "cbw"
+    "cwde", "cdqe", "cwd", "cdq", "cqo"
+    ;; cmovcc (21..36)
+    "cmovo", "cmovno", "cmovb", "cmovae", "cmove", "cmovne", "cmovbe", "cmova"
+    "cmovs", "cmovns", "cmovp", "cmovnp", "cmovl", "cmovge", "cmovle", "cmovg"
+    ;; Integer ALU, mul/div, shifts, bitops (37..72)
+    "add", "adc", "sub", "sbb", "and", "or", "xor", "cmp"
+    "test", "inc", "dec", "neg", "not", "mul", "imul", "div"
+    "idiv", "shl", "shr", "sar", "rol", "ror", "rcl", "rcr"
+    "shld", "shrd", "bt", "bts", "btr", "btc", "bsf", "bsr"
+    "popcnt", "lzcnt", "tzcnt", "crc32"
+    ;; setcc (73..88)
+    "seto", "setno", "setb", "setae", "sete", "setne", "setbe", "seta"
+    "sets", "setns", "setp", "setnp", "setl", "setge", "setle", "setg"
+    ;; BMI1 & BMI2 (89..101)
+    "andn", "bextr", "blsi", "blsmsk", "blsr", "bzhi", "mulx", "pdep"
+    "pext", "rorx", "sarx", "shlx", "shrx"
+    ;; Atomics & barriers (102..109)
+    "cmpxchg", "cmpxchg8b", "cmpxchg16b", "xadd", "mfence", "lfence", "sfence", "pause"
+    ;; Control flow & strings (110..152)
+    "jmp", "jo", "jno", "jb", "jae", "je", "jne", "jbe"
+    "ja", "js", "jns", "jp", "jnp", "jl", "jge", "jle"
+    "jg", "jrcxz", "loop", "loope", "loopne", "call", "ret", "nop"
+    "endbr64", "movsb", "movsw", "movsd", "movsq", "stosb", "stosw", "stosd"
+    "stosq", "scasb", "scasw", "scasd", "scasq", "cmpsb", "cmpsw", "cmpsd"
+    "cmpsq", "cld", "std"
+    ;; System, traps & flags (153..167)
+    "int3", "int", "ud2", "syscall", "sysret", "cpuid", "rdtsc", "rdtscp"
+    "xgetbv", "hlt", "clc", "stc", "cmc", "lahf", "sahf"
+    ;; SSE data movement (168..189)
+    "movaps", "movups", "movapd", "movupd", "movss", "movsd", "movdqa", "movdqu"
+    "movd", "movq", "movhlps", "movlhps", "movlps", "movhps", "movlpd", "movhpd"
+    "movmskps", "movmskpd", "pmovmskb", "lddqu", "ldmxcsr", "stmxcsr"
+    ;; SSE FP math, logic & compare (190..237)
+    "addss", "addsd", "addps", "addpd", "subss", "subsd", "subps", "subpd"
+    "mulss", "mulsd", "mulps", "mulpd", "divss", "divsd", "divps", "divpd"
+    "sqrtss", "sqrtsd", "sqrtps", "sqrtpd", "minss", "minsd", "minps", "minpd"
+    "maxss", "maxsd", "maxps", "maxpd", "roundss", "roundsd", "roundps", "roundpd"
+    "andps", "andpd", "andnps", "andnpd", "orps", "orpd", "xorps", "xorpd"
+    "ucomiss", "ucomisd", "comiss", "comisd", "cmpss", "cmpsd", "cmpps", "cmppd"
+    ;; SSE conversions (238..253)
+    "cvtsi2ss", "cvtsi2sd", "cvtss2si", "cvtsd2si", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss"
+    "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvtdq2pd", "cvtps2dq", "cvtpd2dq", "cvttps2dq", "cvttpd2dq"
+    ;; Packed integer & shuffle/extract/insert (254..351)
+    "paddb", "paddw", "paddd", "paddq", "paddsb", "paddsw", "paddusb", "paddusw"
+    "psubb", "psubw", "psubd", "psubq", "psubsb", "psubsw", "psubusb", "psubusw"
+    "pmullw", "pmulld", "pmulhw", "pmulhuw", "pmuludq", "pand", "pandn", "por"
+    "pxor", "psllw", "pslld", "psllq", "pslldq", "psrlw", "psrld", "psrlq"
+    "psrldq", "psraw", "psrad", "pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpeqq", "pcmpgtb"
+    "pcmpgtw", "pcmpgtd", "pcmpgtq", "pminub", "pmaxub", "pminsw", "pmaxsw", "pminsb"
+    "pmaxsb", "pminuw", "pmaxuw", "pminsd", "pmaxsd", "pminud", "pmaxud", "pshufd"
+    "pshufhw", "pshuflw", "pshufb", "shufps", "shufpd", "punpcklbw", "punpcklwd", "punpckldq"
+    "punpcklqdq", "punpckhbw", "punpckhwd", "punpckhdq", "punpckhqdq", "unpcklps", "unpckhps", "unpcklpd"
+    "unpckhpd", "packsswb", "packssdw", "packuswb", "packusdw", "pextrb", "pextrw", "pextrd"
+    "pextrq", "pinsrb", "pinsrw", "pinsrd", "pinsrq", "pmovsxbw", "pmovsxbd", "pmovsxbq"
+    "pmovsxwd", "pmovsxwq", "pmovsxdq", "pmovzxbw", "pmovzxbd", "pmovzxbq", "pmovzxwd", "pmovzxwq"
+    "pmovzxdq", "ptest"
+]
+
+;;; Returns the canonical Intel mnemonic string for `tag`.
+public tagName = fun tag: inst/Tag -> ptr 'Constant slice U8.
+    idx = USize (U16 tag)
+    if idx < inst/tag_count. tag_names[idx] else "invalid"
+
+;;; Single-source-of-truth encoding/decoding table.
+;;; Entries are ordered so canonical shorter encodings are chosen first by the encoder.
+public encodings = [
+    ;; MOV
+    mk .mov .mr .legacy .none 0x88 EXT_NONE .fixed .rm8 .r8 .none F_NONE
+    mk .mov .mr .legacy .none 0x89 EXT_NONE .scalable .rm_v .r_v .none F_NONE
+    mk .mov .rm .legacy .none 0x8A EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .mov .rm .legacy .none 0x8B EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .mov .oi .legacy .none 0xB0 EXT_NONE .fixed .r8 .imm8 .none F_PLUS_RD
+    mk .mov .oi .legacy .none 0xB8 EXT_NONE .w16 .r16 .imm16 .none F_PLUS_RD
+    mk .mov .oi .legacy .none 0xB8 EXT_NONE .w0 .r32 .imm32 .none F_PLUS_RD
+    mk .mov .mi .legacy .none 0xC6 0 .fixed .rm8 .imm8 .none F_NONE
+    mk .mov .mi .legacy .none 0xC7 0 .scalable .rm_v .imm_v .none F_NONE
+    mk .movabs .oi .legacy .none 0xB8 EXT_NONE .w1 .r64 .imm64 .none F_PLUS_RD
+
+    ;; MOVZX / MOVSX / MOVSXD / LEA / XCHG / BSWAP / MOVBE
+    mk .movzx .rm .m0f .none 0xB6 EXT_NONE .scalable .r_v .rm8 .none F_NONE
+    mk .movzx .rm .m0f .none 0xB7 EXT_NONE .scale_32_64 .r_32_64 .rm16 .none F_NONE
+    mk .movsx .rm .m0f .none 0xBE EXT_NONE .scalable .r_v .rm8 .none F_NONE
+    mk .movsx .rm .m0f .none 0xBF EXT_NONE .scale_32_64 .r_32_64 .rm16 .none F_NONE
+    mk .movsxd .rm .legacy .none 0x63 EXT_NONE .w1 .r64 .rm32 .none F_NONE
+    mk .movsxd .rm .legacy .none 0x63 EXT_NONE .w0 .r32 .rm32 .none F_DECODE_ONLY
+    mk .lea .rm .legacy .none 0x8D EXT_NONE .scalable .r_v .m_only .none F_RM_MEM_ONLY
+    mk .pause .zo .legacy .pf3 0x90 EXT_NONE .fixed .none .none .none F_NONE
+    mk .nop .zo .legacy .np 0x90 EXT_NONE .fixed .none .none .none F_NONE
+    mk .nop .m .m0f .none 0x1F 0 .scalable .rm_v .none .none F_NONE
+    mk .xchg .xchg_o .legacy .none 0x90 EXT_NONE .scalable .r_v .fix_ax_v .none F_PLUS_RD
+    mk .xchg .mr .legacy .none 0x86 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .xchg .mr .legacy .none 0x87 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .bswap .o .m0f .none 0xC8 EXT_NONE .scale_32_64 .r_32_64 .none .none F_PLUS_RD
+    mk .movbe .rm .m0f38 .none 0xF0 EXT_NONE .scalable .r_v .m_v .none F_RM_MEM_ONLY
+    mk .movbe .mr .m0f38 .none 0xF1 EXT_NONE .scalable .m_v .r_v .none F_RM_MEM_ONLY
+
+    ;; Stack & sign extensions
+    mk .push .o .legacy .none 0x50 EXT_NONE .def64 .r_def64 .none .none F_PLUS_RD
+    mk .push .i0 .legacy .none 0x6A EXT_NONE .fixed .imm8s .none .none F_NONE
+    mk .push .i0 .legacy .none 0x68 EXT_NONE .fixed .imm32s .none .none F_NONE
+    mk .push .m .legacy .none 0xFF 6 .def64 .rm_def64 .none .none F_NONE
+    mk .pop .o .legacy .none 0x58 EXT_NONE .def64 .r_def64 .none .none F_PLUS_RD
+    mk .pop .m .legacy .none 0x8F 0 .def64 .rm_def64 .none .none F_NONE
+    mk .pushf .zo .legacy .none 0x9C EXT_NONE .def64_only .none .none .none F_NONE
+    mk .popf .zo .legacy .none 0x9D EXT_NONE .def64_only .none .none .none F_NONE
+    mk .enter .ii .legacy .none 0xC8 EXT_NONE .fixed .imm16 .imm8 .none F_NONE
+    mk .leave .zo .legacy .none 0xC9 EXT_NONE .fixed .none .none .none F_NONE
+    mk .cbw .zo .legacy .none 0x98 EXT_NONE .w16 .none .none .none F_NONE
+    mk .cwde .zo .legacy .none 0x98 EXT_NONE .w0 .none .none .none F_NONE
+    mk .cdqe .zo .legacy .none 0x98 EXT_NONE .w1 .none .none .none F_NONE
+    mk .cwd .zo .legacy .none 0x99 EXT_NONE .w16 .none .none .none F_NONE
+    mk .cdq .zo .legacy .none 0x99 EXT_NONE .w0 .none .none .none F_NONE
+    mk .cqo .zo .legacy .none 0x99 EXT_NONE .w1 .none .none .none F_NONE
+
+    ;; Conditional moves (0x0F 0x40..0x4F)
+    mk .cmovo .rm .m0f .none 0x40 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovno .rm .m0f .none 0x41 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovb .rm .m0f .none 0x42 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovae .rm .m0f .none 0x43 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmove .rm .m0f .none 0x44 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovne .rm .m0f .none 0x45 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovbe .rm .m0f .none 0x46 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmova .rm .m0f .none 0x47 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovs .rm .m0f .none 0x48 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovns .rm .m0f .none 0x49 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovp .rm .m0f .none 0x4A EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovnp .rm .m0f .none 0x4B EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovl .rm .m0f .none 0x4C EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovge .rm .m0f .none 0x4D EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovle .rm .m0f .none 0x4E EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmovg .rm .m0f .none 0x4F EXT_NONE .scalable .r_v .rm_v .none F_NONE
+
+    ;; Standard ALU binary ops: ADD (0), OR (1), ADC (2), SBB (3), AND (4), SUB (5), XOR (6), CMP (7)
+    ;; ADD
+    mk .add .mr .legacy .none 0x00 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .add .mr .legacy .none 0x01 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .add .rm .legacy .none 0x02 EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .add .rm .legacy .none 0x03 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .add .i_acc .legacy .none 0x04 EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .add .mi .legacy .none 0x83 0 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .add .i_acc .legacy .none 0x05 EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .add .mi .legacy .none 0x80 0 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .add .mi .legacy .none 0x81 0 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; OR
+    mk .or .mr .legacy .none 0x08 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .or .mr .legacy .none 0x09 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .or .rm .legacy .none 0x0A EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .or .rm .legacy .none 0x0B EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .or .i_acc .legacy .none 0x0C EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .or .mi .legacy .none 0x83 1 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .or .i_acc .legacy .none 0x0D EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .or .mi .legacy .none 0x80 1 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .or .mi .legacy .none 0x81 1 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; ADC
+    mk .adc .mr .legacy .none 0x10 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .adc .mr .legacy .none 0x11 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .adc .rm .legacy .none 0x12 EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .adc .rm .legacy .none 0x13 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .adc .i_acc .legacy .none 0x14 EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .adc .mi .legacy .none 0x83 2 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .adc .i_acc .legacy .none 0x15 EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .adc .mi .legacy .none 0x80 2 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .adc .mi .legacy .none 0x81 2 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; SBB
+    mk .sbb .mr .legacy .none 0x18 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .sbb .mr .legacy .none 0x19 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .sbb .rm .legacy .none 0x1A EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .sbb .rm .legacy .none 0x1B EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .sbb .i_acc .legacy .none 0x1C EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .sbb .mi .legacy .none 0x83 3 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .sbb .i_acc .legacy .none 0x1D EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .sbb .mi .legacy .none 0x80 3 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .sbb .mi .legacy .none 0x81 3 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; AND
+    mk .and .mr .legacy .none 0x20 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .and .mr .legacy .none 0x21 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .and .rm .legacy .none 0x22 EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .and .rm .legacy .none 0x23 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .and .i_acc .legacy .none 0x24 EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .and .mi .legacy .none 0x83 4 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .and .i_acc .legacy .none 0x25 EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .and .mi .legacy .none 0x80 4 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .and .mi .legacy .none 0x81 4 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; SUB
+    mk .sub .mr .legacy .none 0x28 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .sub .mr .legacy .none 0x29 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .sub .rm .legacy .none 0x2A EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .sub .rm .legacy .none 0x2B EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .sub .i_acc .legacy .none 0x2C EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .sub .mi .legacy .none 0x83 5 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .sub .i_acc .legacy .none 0x2D EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .sub .mi .legacy .none 0x80 5 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .sub .mi .legacy .none 0x81 5 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; XOR
+    mk .xor .mr .legacy .none 0x30 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .xor .mr .legacy .none 0x31 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .xor .rm .legacy .none 0x32 EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .xor .rm .legacy .none 0x33 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .xor .i_acc .legacy .none 0x34 EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .xor .mi .legacy .none 0x83 6 .scalable .rm_v .imm8s .none F_LOCKABLE
+    mk .xor .i_acc .legacy .none 0x35 EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .xor .mi .legacy .none 0x80 6 .fixed .rm8 .imm8 .none F_LOCKABLE
+    mk .xor .mi .legacy .none 0x81 6 .scalable .rm_v .imm_v .none F_LOCKABLE
+
+    ;; CMP
+    mk .cmp .mr .legacy .none 0x38 EXT_NONE .fixed .rm8 .r8 .none F_NONE
+    mk .cmp .mr .legacy .none 0x39 EXT_NONE .scalable .rm_v .r_v .none F_NONE
+    mk .cmp .rm .legacy .none 0x3A EXT_NONE .fixed .r8 .rm8 .none F_NONE
+    mk .cmp .rm .legacy .none 0x3B EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .cmp .i_acc .legacy .none 0x3C EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .cmp .mi .legacy .none 0x83 7 .scalable .rm_v .imm8s .none F_NONE
+    mk .cmp .i_acc .legacy .none 0x3D EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .cmp .mi .legacy .none 0x80 7 .fixed .rm8 .imm8 .none F_NONE
+    mk .cmp .mi .legacy .none 0x81 7 .scalable .rm_v .imm_v .none F_NONE
+
+    ;; TEST
+    mk .test .mr .legacy .none 0x84 EXT_NONE .fixed .rm8 .r8 .none F_NONE
+    mk .test .mr .legacy .none 0x85 EXT_NONE .scalable .rm_v .r_v .none F_NONE
+    mk .test .i_acc .legacy .none 0xA8 EXT_NONE .fixed .fix_al .imm8 .none F_NONE
+    mk .test .i_acc .legacy .none 0xA9 EXT_NONE .scalable .fix_ax_v .imm_v .none F_NONE
+    mk .test .mi .legacy .none 0xF6 0 .fixed .rm8 .imm8 .none F_NONE
+    mk .test .mi .legacy .none 0xF7 0 .scalable .rm_v .imm_v .none F_NONE
+
+    ;; Unary ALU & mul/div
+    mk .inc .m .legacy .none 0xFE 0 .fixed .rm8 .none .none F_LOCKABLE
+    mk .inc .m .legacy .none 0xFF 0 .scalable .rm_v .none .none F_LOCKABLE
+    mk .dec .m .legacy .none 0xFE 1 .fixed .rm8 .none .none F_LOCKABLE
+    mk .dec .m .legacy .none 0xFF 1 .scalable .rm_v .none .none F_LOCKABLE
+    mk .not .m .legacy .none 0xF6 2 .fixed .rm8 .none .none F_LOCKABLE
+    mk .not .m .legacy .none 0xF7 2 .scalable .rm_v .none .none F_LOCKABLE
+    mk .neg .m .legacy .none 0xF6 3 .fixed .rm8 .none .none F_LOCKABLE
+    mk .neg .m .legacy .none 0xF7 3 .scalable .rm_v .none .none F_LOCKABLE
+    mk .mul .m .legacy .none 0xF6 4 .fixed .rm8 .none .none F_NONE
+    mk .mul .m .legacy .none 0xF7 4 .scalable .rm_v .none .none F_NONE
+    mk .imul .m .legacy .none 0xF6 5 .fixed .rm8 .none .none F_NONE
+    mk .imul .m .legacy .none 0xF7 5 .scalable .rm_v .none .none F_NONE
+    mk .imul .rm .m0f .none 0xAF EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .imul .rmi .legacy .none 0x6B EXT_NONE .scalable .r_v .rm_v .imm8s F_NONE
+    mk .imul .rmi .legacy .none 0x69 EXT_NONE .scalable .r_v .rm_v .imm_v F_NONE
+    mk .div .m .legacy .none 0xF6 6 .fixed .rm8 .none .none F_NONE
+    mk .div .m .legacy .none 0xF7 6 .scalable .rm_v .none .none F_NONE
+    mk .idiv .m .legacy .none 0xF6 7 .fixed .rm8 .none .none F_NONE
+    mk .idiv .m .legacy .none 0xF7 7 .scalable .rm_v .none .none F_NONE
+
+    ;; Shifts & rotates (ROL=0, ROR=1, RCL=2, RCR=3, SHL=4, SHR=5, SAR=7)
+    mk .rol .m1 .legacy .none 0xD0 0 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .rol .mc .legacy .none 0xD2 0 .fixed .rm8 .fix_cl .none F_NONE
+    mk .rol .mi .legacy .none 0xC0 0 .fixed .rm8 .imm8 .none F_NONE
+    mk .rol .m1 .legacy .none 0xD1 0 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .rol .mc .legacy .none 0xD3 0 .scalable .rm_v .fix_cl .none F_NONE
+    mk .rol .mi .legacy .none 0xC1 0 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .ror .m1 .legacy .none 0xD0 1 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .ror .mc .legacy .none 0xD2 1 .fixed .rm8 .fix_cl .none F_NONE
+    mk .ror .mi .legacy .none 0xC0 1 .fixed .rm8 .imm8 .none F_NONE
+    mk .ror .m1 .legacy .none 0xD1 1 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .ror .mc .legacy .none 0xD3 1 .scalable .rm_v .fix_cl .none F_NONE
+    mk .ror .mi .legacy .none 0xC1 1 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .rcl .m1 .legacy .none 0xD0 2 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .rcl .mc .legacy .none 0xD2 2 .fixed .rm8 .fix_cl .none F_NONE
+    mk .rcl .mi .legacy .none 0xC0 2 .fixed .rm8 .imm8 .none F_NONE
+    mk .rcl .m1 .legacy .none 0xD1 2 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .rcl .mc .legacy .none 0xD3 2 .scalable .rm_v .fix_cl .none F_NONE
+    mk .rcl .mi .legacy .none 0xC1 2 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .rcr .m1 .legacy .none 0xD0 3 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .rcr .mc .legacy .none 0xD2 3 .fixed .rm8 .fix_cl .none F_NONE
+    mk .rcr .mi .legacy .none 0xC0 3 .fixed .rm8 .imm8 .none F_NONE
+    mk .rcr .m1 .legacy .none 0xD1 3 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .rcr .mc .legacy .none 0xD3 3 .scalable .rm_v .fix_cl .none F_NONE
+    mk .rcr .mi .legacy .none 0xC1 3 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .shl .m1 .legacy .none 0xD0 4 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .shl .mc .legacy .none 0xD2 4 .fixed .rm8 .fix_cl .none F_NONE
+    mk .shl .mi .legacy .none 0xC0 4 .fixed .rm8 .imm8 .none F_NONE
+    mk .shl .m1 .legacy .none 0xD1 4 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .shl .mc .legacy .none 0xD3 4 .scalable .rm_v .fix_cl .none F_NONE
+    mk .shl .mi .legacy .none 0xC1 4 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .shr .m1 .legacy .none 0xD0 5 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .shr .mc .legacy .none 0xD2 5 .fixed .rm8 .fix_cl .none F_NONE
+    mk .shr .mi .legacy .none 0xC0 5 .fixed .rm8 .imm8 .none F_NONE
+    mk .shr .m1 .legacy .none 0xD1 5 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .shr .mc .legacy .none 0xD3 5 .scalable .rm_v .fix_cl .none F_NONE
+    mk .shr .mi .legacy .none 0xC1 5 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .sar .m1 .legacy .none 0xD0 7 .fixed .rm8 .fix_imm1 .none F_NONE
+    mk .sar .mc .legacy .none 0xD2 7 .fixed .rm8 .fix_cl .none F_NONE
+    mk .sar .mi .legacy .none 0xC0 7 .fixed .rm8 .imm8 .none F_NONE
+    mk .sar .m1 .legacy .none 0xD1 7 .scalable .rm_v .fix_imm1 .none F_NONE
+    mk .sar .mc .legacy .none 0xD3 7 .scalable .rm_v .fix_cl .none F_NONE
+    mk .sar .mi .legacy .none 0xC1 7 .scalable .rm_v .imm8 .none F_NONE
+
+    mk .shld .mri .m0f .none 0xA4 EXT_NONE .scalable .rm_v .r_v .imm8 F_NONE
+    mk .shld .mrc .m0f .none 0xA5 EXT_NONE .scalable .rm_v .r_v .fix_cl F_NONE
+    mk .shrd .mri .m0f .none 0xAC EXT_NONE .scalable .rm_v .r_v .imm8 F_NONE
+    mk .shrd .mrc .m0f .none 0xAD EXT_NONE .scalable .rm_v .r_v .fix_cl F_NONE
+
+    ;; Bit test / scan / popcnt / lzcnt / tzcnt / crc32
+    mk .bt .mr .m0f .none 0xA3 EXT_NONE .scalable .rm_v .r_v .none F_NONE
+    mk .bt .mi .m0f .none 0xBA 4 .scalable .rm_v .imm8 .none F_NONE
+    mk .bts .mr .m0f .none 0xAB EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .bts .mi .m0f .none 0xBA 5 .scalable .rm_v .imm8 .none F_LOCKABLE
+    mk .btr .mr .m0f .none 0xB3 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .btr .mi .m0f .none 0xBA 6 .scalable .rm_v .imm8 .none F_LOCKABLE
+    mk .btc .mr .m0f .none 0xBB EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .btc .mi .m0f .none 0xBA 7 .scalable .rm_v .imm8 .none F_LOCKABLE
+    mk .tzcnt .rm .m0f .pf3 0xBC EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .bsf .rm .m0f .none 0xBC EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .lzcnt .rm .m0f .pf3 0xBD EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .bsr .rm .m0f .none 0xBD EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .popcnt .rm .m0f .pf3 0xB8 EXT_NONE .scalable .r_v .rm_v .none F_NONE
+    mk .crc32 .rm .m0f38 .pf2 0xF0 EXT_NONE .scale_32_64 .r_32_64 .rm8 .none F_NONE
+    mk .crc32 .rm .m0f38 .pf2 0xF1 EXT_NONE .w16 .r32 .rm16 .none F_NONE
+    mk .crc32 .rm .m0f38 .pf2 0xF1 EXT_NONE .w0 .r32 .rm32 .none F_NONE
+    mk .crc32 .rm .m0f38 .pf2 0xF1 EXT_NONE .w1 .r64 .rm64 .none F_NONE
+
+    ;; Conditional byte set (0x0F 0x90..0x9F; ModRM.reg is ignored on decode, 0 on encode)
+    mk .seto .m .m0f .none 0x90 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setno .m .m0f .none 0x91 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setb .m .m0f .none 0x92 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setae .m .m0f .none 0x93 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .sete .m .m0f .none 0x94 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setne .m .m0f .none 0x95 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setbe .m .m0f .none 0x96 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .seta .m .m0f .none 0x97 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .sets .m .m0f .none 0x98 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setns .m .m0f .none 0x99 EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setp .m .m0f .none 0x9A EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setnp .m .m0f .none 0x9B EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setl .m .m0f .none 0x9C EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setge .m .m0f .none 0x9D EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setle .m .m0f .none 0x9E EXT_NONE .fixed .rm8 .none .none F_NONE
+    mk .setg .m .m0f .none 0x9F EXT_NONE .fixed .rm8 .none .none F_NONE
+
+    ;; BMI1 & BMI2 (VEX-encoded, 32/64-bit via VEX.W)
+    mk .andn .rvm .vex_0f38 .np 0xF2 EXT_NONE .scale_32_64 .r_32_64 .r_32_64 .rm_32_64 F_NONE
+    mk .bextr .rmv .vex_0f38 .np 0xF7 EXT_NONE .scale_32_64 .r_32_64 .rm_32_64 .r_32_64 F_NONE
+    mk .blsi .vm .vex_0f38 .np 0xF3 3 .scale_32_64 .r_32_64 .rm_32_64 .none F_NONE
+    mk .blsmsk .vm .vex_0f38 .np 0xF3 2 .scale_32_64 .r_32_64 .rm_32_64 .none F_NONE
+    mk .blsr .vm .vex_0f38 .np 0xF3 1 .scale_32_64 .r_32_64 .rm_32_64 .none F_NONE
+    mk .bzhi .rmv .vex_0f38 .np 0xF5 EXT_NONE .scale_32_64 .r_32_64 .rm_32_64 .r_32_64 F_NONE
+    mk .mulx .rvm .vex_0f38 .pf2 0xF6 EXT_NONE .scale_32_64 .r_32_64 .r_32_64 .rm_32_64 F_NONE
+    mk .pdep .rvm .vex_0f38 .pf2 0xF5 EXT_NONE .scale_32_64 .r_32_64 .r_32_64 .rm_32_64 F_NONE
+    mk .pext .rvm .vex_0f38 .pf3 0xF5 EXT_NONE .scale_32_64 .r_32_64 .r_32_64 .rm_32_64 F_NONE
+    mk .rorx .rm_vex_i .vex_0f3a .pf2 0xF0 EXT_NONE .scale_32_64 .r_32_64 .rm_32_64 .imm8 F_NONE
+    mk .sarx .rmv .vex_0f38 .pf3 0xF7 EXT_NONE .scale_32_64 .r_32_64 .rm_32_64 .r_32_64 F_NONE
+    mk .shlx .rmv .vex_0f38 .p66 0xF7 EXT_NONE .scale_32_64 .r_32_64 .rm_32_64 .r_32_64 F_NONE
+    mk .shrx .rmv .vex_0f38 .pf2 0xF7 EXT_NONE .scale_32_64 .r_32_64 .rm_32_64 .r_32_64 F_NONE
+
+    ;; Atomics & barriers
+    mk .cmpxchg .mr .m0f .none 0xB0 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .cmpxchg .mr .m0f .none 0xB1 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .cmpxchg8b .m .m0f .none 0xC7 1 .w0 .m64 .none .none (F_LOCKABLE bor F_RM_MEM_ONLY)
+    mk .cmpxchg16b .m .m0f .none 0xC7 1 .w1 .m128 .none .none (F_LOCKABLE bor F_RM_MEM_ONLY)
+    mk .xadd .mr .m0f .none 0xC0 EXT_NONE .fixed .rm8 .r8 .none F_LOCKABLE
+    mk .xadd .mr .m0f .none 0xC1 EXT_NONE .scalable .rm_v .r_v .none F_LOCKABLE
+    mk .lfence .zo .m0f .np 0xAE 0xE8 .fixed .none .none .none F_EXACT_MODRM
+    mk .mfence .zo .m0f .np 0xAE 0xF0 .fixed .none .none .none F_EXACT_MODRM
+    mk .sfence .zo .m0f .np 0xAE 0xF8 .fixed .none .none .none F_EXACT_MODRM
+
+    ;; Control flow & strings
+    mk .jmp .d .legacy .none 0xEB EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jmp .d .legacy .none 0xE9 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jmp .m .legacy .none 0xFF 4 .def64_only .rm64 .none .none F_NONE
+    mk .call .d .legacy .none 0xE8 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .call .m .legacy .none 0xFF 2 .def64_only .rm64 .none .none F_NONE
+    mk .ret .zo .legacy .none 0xC3 EXT_NONE .fixed .none .none .none F_NONE
+    mk .ret .i0 .legacy .none 0xC2 EXT_NONE .fixed .imm16 .none .none F_NONE
+    mk .jrcxz .d .legacy .none 0xE3 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .loopne .d .legacy .none 0xE0 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .loope .d .legacy .none 0xE1 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .loop .d .legacy .none 0xE2 EXT_NONE .fixed .rel8 .none .none F_NONE
+
+    ;; Jcc rel8 (0x70..0x7F) & rel32 (0x0F 0x80..0x8F)
+    mk .jo .d .legacy .none 0x70 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jo .d .m0f .none 0x80 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jno .d .legacy .none 0x71 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jno .d .m0f .none 0x81 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jb .d .legacy .none 0x72 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jb .d .m0f .none 0x82 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jae .d .legacy .none 0x73 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jae .d .m0f .none 0x83 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .je .d .legacy .none 0x74 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .je .d .m0f .none 0x84 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jne .d .legacy .none 0x75 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jne .d .m0f .none 0x85 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jbe .d .legacy .none 0x76 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jbe .d .m0f .none 0x86 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .ja .d .legacy .none 0x77 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .ja .d .m0f .none 0x87 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .js .d .legacy .none 0x78 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .js .d .m0f .none 0x88 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jns .d .legacy .none 0x79 EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jns .d .m0f .none 0x89 EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jp .d .legacy .none 0x7A EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jp .d .m0f .none 0x8A EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jnp .d .legacy .none 0x7B EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jnp .d .m0f .none 0x8B EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jl .d .legacy .none 0x7C EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jl .d .m0f .none 0x8C EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jge .d .legacy .none 0x7D EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jge .d .m0f .none 0x8D EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jle .d .legacy .none 0x7E EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jle .d .m0f .none 0x8E EXT_NONE .fixed .rel32 .none .none F_NONE
+    mk .jg .d .legacy .none 0x7F EXT_NONE .fixed .rel8 .none .none F_NONE
+    mk .jg .d .m0f .none 0x8F EXT_NONE .fixed .rel32 .none .none F_NONE
+
+    ;; CET & String ops
+    mk .endbr64 .zo .m0f .pf3 0x1E 0xFA .fixed .none .none .none F_EXACT_MODRM
+    mk .movsb .zo .legacy .none 0xA4 EXT_NONE .fixed .none .none .none F_REPABLE
+    mk .movsw .zo .legacy .none 0xA5 EXT_NONE .w16 .none .none .none F_REPABLE
+    mk .movsd_str .zo .legacy .none 0xA5 EXT_NONE .w0 .none .none .none F_REPABLE
+    mk .movsq .zo .legacy .none 0xA5 EXT_NONE .w1 .none .none .none F_REPABLE
+    mk .stosb .zo .legacy .none 0xAA EXT_NONE .fixed .none .none .none F_REPABLE
+    mk .stosw .zo .legacy .none 0xAB EXT_NONE .w16 .none .none .none F_REPABLE
+    mk .stosd .zo .legacy .none 0xAB EXT_NONE .w0 .none .none .none F_REPABLE
+    mk .stosq .zo .legacy .none 0xAB EXT_NONE .w1 .none .none .none F_REPABLE
+    mk .scasb .zo .legacy .none 0xAE EXT_NONE .fixed .none .none .none F_REPNEABLE
+    mk .scasw .zo .legacy .none 0xAF EXT_NONE .w16 .none .none .none F_REPNEABLE
+    mk .scasd .zo .legacy .none 0xAF EXT_NONE .w0 .none .none .none F_REPNEABLE
+    mk .scasq .zo .legacy .none 0xAF EXT_NONE .w1 .none .none .none F_REPNEABLE
+    mk .cmpsb .zo .legacy .none 0xA6 EXT_NONE .fixed .none .none .none F_REPNEABLE
+    mk .cmpsw .zo .legacy .none 0xA7 EXT_NONE .w16 .none .none .none F_REPNEABLE
+    mk .cmpsd_str .zo .legacy .none 0xA7 EXT_NONE .w0 .none .none .none F_REPNEABLE
+    mk .cmpsq .zo .legacy .none 0xA7 EXT_NONE .w1 .none .none .none F_REPNEABLE
+    mk .cld .zo .legacy .none 0xFC EXT_NONE .fixed .none .none .none F_NONE
+    mk .std .zo .legacy .none 0xFD EXT_NONE .fixed .none .none .none F_NONE
+
+    ;; System, traps & flags
+    mk .int3 .zo .legacy .none 0xCC EXT_NONE .fixed .none .none .none F_NONE
+    mk .int .i0 .legacy .none 0xCD EXT_NONE .fixed .imm8 .none .none F_NONE
+    mk .ud2 .zo .m0f .none 0x0B EXT_NONE .fixed .none .none .none F_NONE
+    mk .syscall .zo .m0f .none 0x05 EXT_NONE .fixed .none .none .none F_NONE
+    mk .sysret .zo .m0f .none 0x07 EXT_NONE .fixed .none .none .none F_NONE
+    mk .cpuid .zo .m0f .none 0xA2 EXT_NONE .fixed .none .none .none F_NONE
+    mk .rdtsc .zo .m0f .none 0x31 EXT_NONE .fixed .none .none .none F_NONE
+    mk .rdtscp .zo .m0f .np 0x01 0xF9 .fixed .none .none .none F_EXACT_MODRM
+    mk .xgetbv .zo .m0f .np 0x01 0xD0 .fixed .none .none .none F_EXACT_MODRM
+    mk .hlt .zo .legacy .none 0xF4 EXT_NONE .fixed .none .none .none F_NONE
+    mk .clc .zo .legacy .none 0xF8 EXT_NONE .fixed .none .none .none F_NONE
+    mk .stc .zo .legacy .none 0xF9 EXT_NONE .fixed .none .none .none F_NONE
+    mk .cmc .zo .legacy .none 0xF5 EXT_NONE .fixed .none .none .none F_NONE
+    mk .lahf .zo .legacy .none 0x9F EXT_NONE .fixed .none .none .none F_NONE
+    mk .sahf .zo .legacy .none 0x9E EXT_NONE .fixed .none .none .none F_NONE
+
+    ;; SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2 data movement
+    mk .movups .rm .m0f .np 0x10 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .movups .mr .m0f .np 0x11 EXT_NONE .fixed .xmm_m128 .xmm .none F_NONE
+    mk .movupd .rm .m0f .p66 0x10 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .movupd .mr .m0f .p66 0x11 EXT_NONE .fixed .xmm_m128 .xmm .none F_NONE
+    mk .movss .rm .m0f .pf3 0x10 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .movss .mr .m0f .pf3 0x11 EXT_NONE .fixed .xmm_m32 .xmm .none F_NONE
+    mk .movsd .rm .m0f .pf2 0x10 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .movsd .mr .m0f .pf2 0x11 EXT_NONE .fixed .xmm_m64 .xmm .none F_NONE
+    mk .movaps .rm .m0f .np 0x28 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .movaps .mr .m0f .np 0x29 EXT_NONE .fixed .xmm_m128 .xmm .none F_NONE
+    mk .movapd .rm .m0f .p66 0x28 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .movapd .mr .m0f .p66 0x29 EXT_NONE .fixed .xmm_m128 .xmm .none F_NONE
+    mk .movdqa .rm .m0f .p66 0x6F EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .movdqa .mr .m0f .p66 0x7F EXT_NONE .fixed .xmm_m128 .xmm .none F_NONE
+    mk .movdqu .rm .m0f .pf3 0x6F EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .movdqu .mr .m0f .pf3 0x7F EXT_NONE .fixed .xmm_m128 .xmm .none F_NONE
+    mk .movd .rm .m0f .p66 0x6E EXT_NONE .w0 .xmm .rm32 .none F_NONE
+    mk .movd .mr .m0f .p66 0x7E EXT_NONE .w0 .rm32 .xmm .none F_NONE
+    mk .movq .rm .m0f .p66 0x6E EXT_NONE .w1 .xmm .rm64 .none F_NONE
+    mk .movq .mr .m0f .p66 0x7E EXT_NONE .w1 .rm64 .xmm .none F_NONE
+    mk .movq .rm .m0f .pf3 0x7E EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .movq .mr .m0f .p66 0xD6 EXT_NONE .fixed .xmm_m64 .xmm .none F_NONE
+    mk .movhlps .rm .m0f .np 0x12 EXT_NONE .fixed .xmm .xmm_reg .none F_RM_REG_ONLY
+    mk .movlps .rm .m0f .np 0x12 EXT_NONE .fixed .xmm .m64 .none F_RM_MEM_ONLY
+    mk .movlps .mr .m0f .np 0x13 EXT_NONE .fixed .m64 .xmm .none F_RM_MEM_ONLY
+    mk .movlpd .rm .m0f .p66 0x12 EXT_NONE .fixed .xmm .m64 .none F_RM_MEM_ONLY
+    mk .movlpd .mr .m0f .p66 0x13 EXT_NONE .fixed .m64 .xmm .none F_RM_MEM_ONLY
+    mk .movlhps .rm .m0f .np 0x16 EXT_NONE .fixed .xmm .xmm_reg .none F_RM_REG_ONLY
+    mk .movhps .rm .m0f .np 0x16 EXT_NONE .fixed .xmm .m64 .none F_RM_MEM_ONLY
+    mk .movhps .mr .m0f .np 0x17 EXT_NONE .fixed .m64 .xmm .none F_RM_MEM_ONLY
+    mk .movhpd .rm .m0f .p66 0x16 EXT_NONE .fixed .xmm .m64 .none F_RM_MEM_ONLY
+    mk .movhpd .mr .m0f .p66 0x17 EXT_NONE .fixed .m64 .xmm .none F_RM_MEM_ONLY
+    mk .movmskps .rm .m0f .np 0x50 EXT_NONE .scale_32_64 .r_32_64 .xmm_reg .none F_RM_REG_ONLY
+    mk .movmskpd .rm .m0f .p66 0x50 EXT_NONE .scale_32_64 .r_32_64 .xmm_reg .none F_RM_REG_ONLY
+    mk .pmovmskb .rm .m0f .p66 0xD7 EXT_NONE .scale_32_64 .r_32_64 .xmm_reg .none F_RM_REG_ONLY
+    mk .lddqu .rm .m0f .pf2 0xF0 EXT_NONE .fixed .xmm .m128 .none F_RM_MEM_ONLY
+    mk .ldmxcsr .m .m0f .np 0xAE 2 .fixed .m32 .none .none F_RM_MEM_ONLY
+    mk .stmxcsr .m .m0f .np 0xAE 3 .fixed .m32 .none .none F_RM_MEM_ONLY
+
+    ;; SSE FP math, logic & compare
+    mk .sqrtps .rm .m0f .np 0x51 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .sqrtpd .rm .m0f .p66 0x51 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .sqrtss .rm .m0f .pf3 0x51 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .sqrtsd .rm .m0f .pf2 0x51 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .andps .rm .m0f .np 0x54 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .andpd .rm .m0f .p66 0x54 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .andnps .rm .m0f .np 0x55 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .andnpd .rm .m0f .p66 0x55 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .orps .rm .m0f .np 0x56 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .orpd .rm .m0f .p66 0x56 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .xorps .rm .m0f .np 0x57 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .xorpd .rm .m0f .p66 0x57 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .addps .rm .m0f .np 0x58 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .addpd .rm .m0f .p66 0x58 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .addss .rm .m0f .pf3 0x58 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .addsd .rm .m0f .pf2 0x58 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .mulps .rm .m0f .np 0x59 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .mulpd .rm .m0f .p66 0x59 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .mulss .rm .m0f .pf3 0x59 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .mulsd .rm .m0f .pf2 0x59 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .subps .rm .m0f .np 0x5C EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .subpd .rm .m0f .p66 0x5C EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .subss .rm .m0f .pf3 0x5C EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .subsd .rm .m0f .pf2 0x5C EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .minps .rm .m0f .np 0x5D EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .minpd .rm .m0f .p66 0x5D EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .minss .rm .m0f .pf3 0x5D EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .minsd .rm .m0f .pf2 0x5D EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .divps .rm .m0f .np 0x5E EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .divpd .rm .m0f .p66 0x5E EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .divss .rm .m0f .pf3 0x5E EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .divsd .rm .m0f .pf2 0x5E EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .maxps .rm .m0f .np 0x5F EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .maxpd .rm .m0f .p66 0x5F EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .maxss .rm .m0f .pf3 0x5F EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .maxsd .rm .m0f .pf2 0x5F EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .ucomiss .rm .m0f .np 0x2E EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .ucomisd .rm .m0f .p66 0x2E EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .comiss .rm .m0f .np 0x2F EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .comisd .rm .m0f .p66 0x2F EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .cmpps .rmi .m0f .np 0xC2 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .cmppd .rmi .m0f .p66 0xC2 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .cmpss .rmi .m0f .pf3 0xC2 EXT_NONE .fixed .xmm .xmm_m32 .imm8 F_NONE
+    mk .cmpsd .rmi .m0f .pf2 0xC2 EXT_NONE .fixed .xmm .xmm_m64 .imm8 F_NONE
+    mk .roundps .rmi .m0f3a .p66 0x08 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .roundpd .rmi .m0f3a .p66 0x09 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .roundss .rmi .m0f3a .p66 0x0A EXT_NONE .fixed .xmm .xmm_m32 .imm8 F_NONE
+    mk .roundsd .rmi .m0f3a .p66 0x0B EXT_NONE .fixed .xmm .xmm_m64 .imm8 F_NONE
+
+    ;; SSE conversions
+    mk .cvtsi2ss .rm .m0f .pf3 0x2A EXT_NONE .scale_32_64 .xmm .rm_32_64 .none F_NONE
+    mk .cvtsi2sd .rm .m0f .pf2 0x2A EXT_NONE .scale_32_64 .xmm .rm_32_64 .none F_NONE
+    mk .cvttss2si .rm .m0f .pf3 0x2C EXT_NONE .scale_32_64 .r_32_64 .xmm_m32 .none F_NONE
+    mk .cvttsd2si .rm .m0f .pf2 0x2C EXT_NONE .scale_32_64 .r_32_64 .xmm_m64 .none F_NONE
+    mk .cvtss2si .rm .m0f .pf3 0x2D EXT_NONE .scale_32_64 .r_32_64 .xmm_m32 .none F_NONE
+    mk .cvtsd2si .rm .m0f .pf2 0x2D EXT_NONE .scale_32_64 .r_32_64 .xmm_m64 .none F_NONE
+    mk .cvtps2pd .rm .m0f .np 0x5A EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .cvtpd2ps .rm .m0f .p66 0x5A EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .cvtss2sd .rm .m0f .pf3 0x5A EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .cvtsd2ss .rm .m0f .pf2 0x5A EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .cvtdq2ps .rm .m0f .np 0x5B EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .cvtps2dq .rm .m0f .p66 0x5B EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .cvttps2dq .rm .m0f .pf3 0x5B EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .cvtdq2pd .rm .m0f .pf3 0xE6 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .cvtpd2dq .rm .m0f .pf2 0xE6 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .cvttpd2dq .rm .m0f .p66 0xE6 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+
+    ;; SSE2 / SSSE3 / SSE4.1 / SSE4.2 packed integer, shuffle, unpack, pack, extract, insert
+    mk .paddb .rm .m0f .p66 0xFC EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddw .rm .m0f .p66 0xFD EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddd .rm .m0f .p66 0xFE EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddq .rm .m0f .p66 0xD4 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddsb .rm .m0f .p66 0xEC EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddsw .rm .m0f .p66 0xED EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddusb .rm .m0f .p66 0xDC EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .paddusw .rm .m0f .p66 0xDD EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubb .rm .m0f .p66 0xF8 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubw .rm .m0f .p66 0xF9 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubd .rm .m0f .p66 0xFA EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubq .rm .m0f .p66 0xFB EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubsb .rm .m0f .p66 0xE8 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubsw .rm .m0f .p66 0xE9 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubusb .rm .m0f .p66 0xD8 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psubusw .rm .m0f .p66 0xD9 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmullw .rm .m0f .p66 0xD5 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmulld .rm .m0f38 .p66 0x40 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmulhw .rm .m0f .p66 0xE5 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmulhuw .rm .m0f .p66 0xE4 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmuludq .rm .m0f .p66 0xF4 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pand .rm .m0f .p66 0xDB EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pandn .rm .m0f .p66 0xDF EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .por .rm .m0f .p66 0xEB EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pxor .rm .m0f .p66 0xEF EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psllw .rm .m0f .p66 0xF1 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psllw .mi .m0f .p66 0x71 6 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .pslld .rm .m0f .p66 0xF2 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pslld .mi .m0f .p66 0x72 6 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psllq .rm .m0f .p66 0xF3 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psllq .mi .m0f .p66 0x73 6 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .pslldq .mi .m0f .p66 0x73 7 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psrlw .rm .m0f .p66 0xD1 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psrlw .mi .m0f .p66 0x71 2 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psrld .rm .m0f .p66 0xD2 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psrld .mi .m0f .p66 0x72 2 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psrlq .rm .m0f .p66 0xD3 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psrlq .mi .m0f .p66 0x73 2 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psrldq .mi .m0f .p66 0x73 3 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psraw .rm .m0f .p66 0xE1 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psraw .mi .m0f .p66 0x71 4 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .psrad .rm .m0f .p66 0xE2 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .psrad .mi .m0f .p66 0x72 4 .fixed .xmm_reg .imm8 .none F_RM_REG_ONLY
+    mk .pcmpeqb .rm .m0f .p66 0x74 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpeqw .rm .m0f .p66 0x75 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpeqd .rm .m0f .p66 0x76 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpeqq .rm .m0f38 .p66 0x29 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpgtb .rm .m0f .p66 0x64 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpgtw .rm .m0f .p66 0x65 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpgtd .rm .m0f .p66 0x66 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pcmpgtq .rm .m0f38 .p66 0x37 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pminub .rm .m0f .p66 0xDA EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmaxub .rm .m0f .p66 0xDE EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pminsw .rm .m0f .p66 0xEA EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmaxsw .rm .m0f .p66 0xEE EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pminsb .rm .m0f38 .p66 0x38 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmaxsb .rm .m0f38 .p66 0x3C EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pminuw .rm .m0f38 .p66 0x3A EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmaxuw .rm .m0f38 .p66 0x3E EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pminsd .rm .m0f38 .p66 0x39 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmaxsd .rm .m0f38 .p66 0x3D EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pminud .rm .m0f38 .p66 0x3B EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pmaxud .rm .m0f38 .p66 0x3F EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pshufd .rmi .m0f .p66 0x70 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .pshufhw .rmi .m0f .pf3 0x70 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .pshuflw .rmi .m0f .pf2 0x70 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .pshufb .rm .m0f38 .p66 0x00 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .shufps .rmi .m0f .np 0xC6 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .shufpd .rmi .m0f .p66 0xC6 EXT_NONE .fixed .xmm .xmm_m128 .imm8 F_NONE
+    mk .punpcklbw .rm .m0f .p66 0x60 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpcklwd .rm .m0f .p66 0x61 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpckldq .rm .m0f .p66 0x62 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpcklqdq .rm .m0f .p66 0x6C EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpckhbw .rm .m0f .p66 0x68 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpckhwd .rm .m0f .p66 0x69 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpckhdq .rm .m0f .p66 0x6A EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .punpckhqdq .rm .m0f .p66 0x6D EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .unpcklps .rm .m0f .np 0x14 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .unpckhps .rm .m0f .np 0x15 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .unpcklpd .rm .m0f .p66 0x14 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .unpckhpd .rm .m0f .p66 0x15 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .packsswb .rm .m0f .p66 0x63 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .packssdw .rm .m0f .p66 0x6B EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .packuswb .rm .m0f .p66 0x67 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .packusdw .rm .m0f38 .p66 0x2B EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+    mk .pextrb .mri .m0f3a .p66 0x14 EXT_NONE .fixed .r32_m8 .xmm .imm8 F_NONE
+    mk .pextrw .rmi .m0f .p66 0xC5 EXT_NONE .scale_32_64 .r_32_64 .xmm_reg .imm8 F_RM_REG_ONLY
+    mk .pextrw .mri .m0f3a .p66 0x15 EXT_NONE .fixed .m16 .xmm .imm8 F_RM_MEM_ONLY
+    mk .pextrd .mri .m0f3a .p66 0x16 EXT_NONE .w0 .rm32 .xmm .imm8 F_NONE
+    mk .pextrq .mri .m0f3a .p66 0x16 EXT_NONE .w1 .rm64 .xmm .imm8 F_NONE
+    mk .pinsrb .rmi .m0f3a .p66 0x20 EXT_NONE .fixed .xmm .r32_m8 .imm8 F_NONE
+    mk .pinsrw .rmi .m0f .p66 0xC4 EXT_NONE .fixed .xmm .r32_m16 .imm8 F_NONE
+    mk .pinsrd .rmi .m0f3a .p66 0x22 EXT_NONE .w0 .xmm .rm32 .imm8 F_NONE
+    mk .pinsrq .rmi .m0f3a .p66 0x22 EXT_NONE .w1 .xmm .rm64 .imm8 F_NONE
+    mk .pmovsxbw .rm .m0f38 .p66 0x20 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .pmovsxbd .rm .m0f38 .p66 0x21 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .pmovsxbq .rm .m0f38 .p66 0x22 EXT_NONE .fixed .xmm .xmm_m16 .none F_NONE
+    mk .pmovsxwd .rm .m0f38 .p66 0x23 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .pmovsxwq .rm .m0f38 .p66 0x24 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .pmovsxdq .rm .m0f38 .p66 0x25 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .pmovzxbw .rm .m0f38 .p66 0x30 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .pmovzxbd .rm .m0f38 .p66 0x31 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .pmovzxbq .rm .m0f38 .p66 0x32 EXT_NONE .fixed .xmm .xmm_m16 .none F_NONE
+    mk .pmovzxwd .rm .m0f38 .p66 0x33 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .pmovzxwq .rm .m0f38 .p66 0x34 EXT_NONE .fixed .xmm .xmm_m32 .none F_NONE
+    mk .pmovzxdq .rm .m0f38 .p66 0x35 EXT_NONE .fixed .xmm .xmm_m64 .none F_NONE
+    mk .ptest .rm .m0f38 .p66 0x17 EXT_NONE .fixed .xmm .xmm_m128 .none F_NONE
+]
+
+;;; Returns the number of encoding descriptors in `encodings`.
+public encodingCount = fun () -> USize.
+    encodings.len
+
+;;; Returns the `idx`-th encoding descriptor from `encodings`.
+public encodingAt = fun idx: USize -> EncodingDesc.
+    encodings[idx]

@@ -1,0 +1,4 @@
+;;; Standalone `x86_64` and `aarch64` ISA encode, decode, and disassembly libraries.
+
+public x86_64 = ~/x86_64/mod
+public aarch64 = ~/aarch64/mod

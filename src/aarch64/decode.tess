@@ -1,0 +1,853 @@
+;;; Table-driven AArch64 (A64) 32-bit machine-code decoder and streaming `Disassembler`.
+
+reg = ~/aarch64/reg
+bits = ~/aarch64/bits
+inst = ~/aarch64/inst
+tbl = ~/aarch64/table
+
+private decodeArrInt = fun q: U32, sz: U32, allow_d2: Bool -> opt reg/Arrangement.
+    if sz == 0.
+        if q == 0. .b8 else .b16
+    else if sz == 1.
+        if q == 0. .h4 else .h8
+    else if sz == 2.
+        if q == 0. .s2 else .s4
+    else if sz == 3 and q == 1 and allow_d2.
+        .d2
+    else
+        null
+
+private decodeArrFp = fun q: U32, sz: U32 -> opt reg/Arrangement.
+    if sz == 0.
+        if q == 0. .s2 else .s4
+    else if sz == 1 and q == 1.
+        .d2
+    else
+        null
+
+private fpWidthFromType = fun ft: U32 -> opt U16.
+    if ft == 0. 32
+    else if ft == 1. 64
+    else if ft == 3. 16
+    else null
+
+private decodeWithSpec = fun s: tbl/EncodingSpec, w: U32 -> /ctrl/Result inst/DecodeError inst/Instruction.
+    rd_id = /instr/castWrap U8 (w band 31)
+    rn_id = /instr/castWrap U8 ((w bshr 5) band 31)
+    rm_id = /instr/castWrap U8 ((w bshr 16) band 31)
+    ra_id = /instr/castWrap U8 ((w bshr 10) band 31)
+    sf = (w bshr 31) band 1 == 1
+
+    match s.class.
+        .fixed_word => .okay inst/Instruction{ .op = s.op }
+
+        .udf => .okay inst/Instruction{ .op = s.op, .imm = I64 (w band 0xFFFF) }
+
+        .bti => .okay inst/Instruction{ .op = s.op, .flags = /instr/castWrap U8 ((w bshr 6) band 3) }
+
+        .barrier => .okay inst/Instruction{ .op = s.op, .imm = I64 ((w bshr 8) band 15) }
+
+        .sys_reg => do
+            o0 = (w bshr 19) band 1
+            op0 = 2 + o0
+            op1 = (w bshr 16) band 7
+            crn = (w bshr 12) band 15
+            crm = (w bshr 8) band 15
+            op2 = (w bshr 5) band 7
+            sr : U16 = /instr/castWrap U16 ((op0 bshl 14) bor (op1 bshl 11) bor (crn bshl 7) bor (crm bshl 3) bor op2)
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg true false rd_id
+                .imm2 = sr
+            }
+
+        .pc_rel => do
+            immlo = U64 ((w bshr 29) band 3)
+            immhi = U64 ((w bshr 5) band 0x7FFFF)
+            raw = (immhi bshl 2) bor immlo
+            sext = bits/signExtend raw 21
+            off = if s.aux == 1. sext bshl 12 else sext
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg true false rd_id
+                .imm = off
+            }
+
+        .add_sub_imm => do
+            rd_sp = s.aux band 1 != 0
+            rn_sp = s.aux band 2 != 0
+            sh = (w bshr 22) band 1
+            imm12 = I64 ((w bshr 10) band 0xFFF)
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf rd_sp rd_id
+                .rn = reg/gpReg sf rn_sp rn_id
+                .imm = imm12
+                .imm2 = if sh == 1. 12 else 0
+            }
+
+        .logical_imm => do
+            rd_sp = s.aux band 1 != 0
+            n_b = /instr/castWrap U8 ((w bshr 22) band 1)
+            immr = /instr/castWrap U8 ((w bshr 16) band 63)
+            imms = /instr/castWrap U8 ((w bshr 10) band 63)
+            bm = bits/decodeBitmaskImm n_b immr imms sf orelse return .error .invalid_bitmask
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf rd_sp rd_id
+                .rn = reg/gpReg sf false rn_id
+                .imm = /instr/castWrap I64 bm
+            }
+
+        .move_wide => do
+            hw = (w bshr 21) band 3
+            when not sf and hw > 1. return .error .unknown_opcode
+            imm16 = I64 ((w bshr 5) band 0xFFFF)
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .imm = imm16
+                .imm2 = /instr/castWrap U16 (hw * 16)
+            }
+
+        .bitfield => do
+            n_b = (w bshr 22) band 1 == 1
+            when n_b != sf. return .error .unknown_opcode
+            immr = (w bshr 16) band 63
+            imms = (w bshr 10) band 63
+            when not sf and (immr >= 32 or imms >= 32). return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .rn = reg/gpReg sf false rn_id
+                .imm = I64 immr
+                .imm2 = /instr/castWrap U16 imms
+            }
+
+        .extract => do
+            n_b = (w bshr 22) band 1 == 1
+            when n_b != sf. return .error .unknown_opcode
+            imms = (w bshr 10) band 63
+            when not sf and imms >= 32. return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .rn = reg/gpReg sf false rn_id
+                .rm = reg/gpReg sf false rm_id
+                .imm = I64 imms
+            }
+
+        .branch_imm => do
+            off = bits/signExtend (U64 (w band 0x03FFFFFF)) 26 bshl 2
+            .okay inst/Instruction{ .op = s.op, .imm = off }
+
+        .cond_branch => do
+            off = bits/signExtend (U64 ((w bshr 5) band 0x7FFFF)) 19 bshl 2
+            cond = inst/condFromU8 (/instr/castWrap U8 (w band 15))
+            .okay inst/Instruction{ .op = s.op, .imm = off, .cond = cond }
+
+        .cmp_branch => do
+            off = bits/signExtend (U64 ((w bshr 5) band 0x7FFFF)) 19 bshl 2
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .imm = off
+            }
+
+        .test_branch => do
+            b5 = (w bshr 31) band 1
+            b40 = (w bshr 19) band 31
+            bit_pos = /instr/castWrap U16 ((b5 bshl 5) bor b40)
+            off = bits/signExtend (U64 ((w bshr 5) band 0x3FFF)) 14 bshl 2
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg (b5 == 1) false rd_id
+                .imm = off
+                .imm2 = bit_pos
+            }
+
+        .branch_reg => .okay inst/Instruction{ .op = s.op, .rn = reg/gpReg true false rn_id }
+
+        .exception => .okay inst/Instruction{ .op = s.op, .imm = I64 ((w bshr 5) band 0xFFFF) }
+
+        .ldr_lit => do
+            off = bits/signExtend (U64 ((w bshr 5) band 0x7FFFF)) 19 bshl 2
+            opc = (w bshr 30) band 3
+            rt = local reg/Reg .x0
+            if s.aux == 0.
+                rt <- reg/gpReg (opc == 1) false rd_id
+            else if s.aux == 1.
+                rt <- reg/gpReg true false rd_id
+            else
+                if opc == 0. rt <- reg/fpReg 32 rd_id
+                else if opc == 1. rt <- reg/fpReg 64 rd_id
+                else if opc == 2. rt <- reg/fpReg 128 rd_id
+                else return .error .unknown_opcode
+            .okay inst/Instruction{ .op = s.op, .rd = rt, .imm = off, .addr_mode = .literal }
+
+        .ldst_pair => do
+            is_fp = s.aux band 1 != 0
+            is_nt = s.aux band 4 != 0
+            is_sw = s.aux band 8 != 0
+            mode_bits = (w bshr 23) band 7
+            am : inst/AddrMode = if is_nt.
+                when mode_bits != 0. return .error .unknown_opcode
+                .signed_off
+            else if mode_bits == 1. .post
+            else if mode_bits == 2. .signed_off
+            else if mode_bits == 3. .pre
+            else return .error .unknown_opcode
+
+            opc = (w bshr 30) band 3
+            rt = local reg/Reg .x0
+            rt2 = local reg/Reg .x0
+            scale = local I64 4
+            if is_fp.
+                if opc == 0.
+                    rt <- reg/fpReg 32 rd_id
+                    rt2 <- reg/fpReg 32 ra_id
+                    scale <- 4
+                else if opc == 1.
+                    rt <- reg/fpReg 64 rd_id
+                    rt2 <- reg/fpReg 64 ra_id
+                    scale <- 8
+                else if opc == 2.
+                    rt <- reg/fpReg 128 rd_id
+                    rt2 <- reg/fpReg 128 ra_id
+                    scale <- 16
+                else return .error .unknown_opcode
+            else if is_sw.
+                rt <- reg/gpReg true false rd_id
+                rt2 <- reg/gpReg true false ra_id
+                scale <- 4
+            else
+                is_64 = opc == 2
+                rt <- reg/gpReg is_64 false rd_id
+                rt2 <- reg/gpReg is_64 false ra_id
+                scale <- if is_64. 8 else 4
+
+            imm7 = bits/signExtend (U64 ((w bshr 15) band 0x7F)) 7
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = rt
+                .rn = reg/gpReg true true rn_id
+                .rm = rt2
+                .imm = imm7 * scale
+                .addr_mode = am
+            }
+
+        .ldst_uimm => do
+            is_fp = s.aux band 8 != 0
+            is_signed = s.aux band 16 != 0
+            sz_kind = s.aux band 3
+            sz_bits = (w bshr 30) band 3
+            opc1 = (w bshr 23) band 1
+            opc0 = (w bshr 22) band 1
+            rt = local reg/Reg .x0
+            scale = local I64 1
+            if is_fp.
+                if opc1 == 1.
+                    when sz_bits != 0. return .error .unknown_opcode
+                    rt <- reg/fpReg 128 rd_id
+                    scale <- 16
+                else
+                    wb : U16 = U16 8 bshl sz_bits
+                    rt <- reg/fpReg wb rd_id
+                    scale <- I64 1 bshl sz_bits
+            else if is_signed.
+                if sz_kind == 2.
+                    rt <- reg/gpReg true false rd_id
+                    scale <- 4
+                else
+                    is_64 = opc0 == 0
+                    rt <- reg/gpReg is_64 false rd_id
+                    scale <- if sz_kind == 0. 1 else 2
+            else
+                if sz_kind == 0.
+                    rt <- reg/gpReg false false rd_id
+                    scale <- 1
+                else if sz_kind == 1.
+                    rt <- reg/gpReg false false rd_id
+                    scale <- 2
+                else
+                    is_64 = sz_bits == 3
+                    rt <- reg/gpReg is_64 false rd_id
+                    scale <- if is_64. 8 else 4
+            imm12 = I64 ((w bshr 10) band 0xFFF)
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = rt
+                .rn = reg/gpReg true true rn_id
+                .imm = imm12 * scale
+                .addr_mode = .uoff
+            }
+
+        .ldst_imm9 => do
+            is_unscaled = s.aux band 64 != 0
+            mode_bits = (w bshr 10) band 3
+            am : inst/AddrMode = if is_unscaled.
+                when mode_bits != 0. return .error .unknown_opcode
+                .unscaled
+            else if mode_bits == 1. .post
+            else if mode_bits == 3. .pre
+            else return .error .unknown_opcode
+
+            is_fp = s.aux band 8 != 0
+            is_signed = s.aux band 16 != 0
+            sz_kind = s.aux band 3
+            sz_bits = (w bshr 30) band 3
+            opc1 = (w bshr 23) band 1
+            opc0 = (w bshr 22) band 1
+            rt = local reg/Reg .x0
+            if is_fp.
+                if opc1 == 1.
+                    when sz_bits != 0. return .error .unknown_opcode
+                    rt <- reg/fpReg 128 rd_id
+                else
+                    wb : U16 = U16 8 bshl sz_bits
+                    rt <- reg/fpReg wb rd_id
+            else if is_signed.
+                if sz_kind == 2. rt <- reg/gpReg true false rd_id
+                else rt <- reg/gpReg (opc0 == 0) false rd_id
+            else
+                if sz_kind == 0 or sz_kind == 1. rt <- reg/gpReg false false rd_id
+                else rt <- reg/gpReg (sz_bits == 3) false rd_id
+
+            imm9 = bits/signExtend (U64 ((w bshr 12) band 0x1FF)) 9
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = rt
+                .rn = reg/gpReg true true rn_id
+                .imm = imm9
+                .addr_mode = am
+            }
+
+        .ldst_reg => do
+            opt_v = /instr/castWrap U8 ((w bshr 13) band 7)
+            when
+                opt_v != 2
+                opt_v != 3
+                opt_v != 6
+                opt_v != 7
+            .
+                return .error .unknown_opcode
+            rm_64 = opt_v == 3 or opt_v == 7
+            s_bit = /instr/castWrap U8 ((w bshr 12) band 1)
+            is_fp = s.aux band 8 != 0
+            is_signed = s.aux band 16 != 0
+            sz_kind = s.aux band 3
+            sz_bits = (w bshr 30) band 3
+            opc1 = (w bshr 23) band 1
+            opc0 = (w bshr 22) band 1
+            rt = local reg/Reg .x0
+            if is_fp.
+                if opc1 == 1.
+                    when sz_bits != 0. return .error .unknown_opcode
+                    rt <- reg/fpReg 128 rd_id
+                else
+                    wb : U16 = U16 8 bshl sz_bits
+                    rt <- reg/fpReg wb rd_id
+            else if is_signed.
+                if sz_kind == 2. rt <- reg/gpReg true false rd_id
+                else rt <- reg/gpReg (opc0 == 0) false rd_id
+            else
+                if sz_kind == 0 or sz_kind == 1. rt <- reg/gpReg false false rd_id
+                else rt <- reg/gpReg (sz_bits == 3) false rd_id
+
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = rt
+                .rn = reg/gpReg true true rn_id
+                .rm = reg/gpReg rm_64 false rm_id
+                .extend = inst/extendFromU8 opt_v
+                .addr_mode = .reg_off
+                .flags = s_bit
+            }
+
+        .ldst_excl => do
+            sz_kind = s.aux band 3
+            is_load = s.aux band 4 != 0
+            is_pair = s.aux band 8 != 0
+            is_ord = s.aux band 16 != 0
+            is_64 = if sz_kind >= 2. (w bshr 30) band 1 == 1 else false
+            ix = local inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg is_64 false rd_id
+                .rn = reg/gpReg true true rn_id
+            }
+            when is_pair.
+                ix.rm <- reg/gpReg is_64 false ra_id
+            when not is_load and not is_ord.
+                ws = reg/gpReg false false rm_id
+                if is_pair. ix.ra <- ws else ix.rm <- ws
+            .okay ix
+
+        .atomic_cas => do
+            sz_kind = s.aux band 3
+            is_64 = if sz_kind >= 2. (w bshr 30) band 1 == 1 else false
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg is_64 false rm_id
+                .rm = reg/gpReg is_64 false rd_id
+                .rn = reg/gpReg true true rn_id
+            }
+
+        .atomic_lse => do
+            is_64 = (w bshr 30) band 1 == 1
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg is_64 false rm_id
+                .rm = reg/gpReg is_64 false rd_id
+                .rn = reg/gpReg true true rn_id
+            }
+
+        .logical_reg => do
+            sh_b = (w bshr 22) band 3
+            imm6 = (w bshr 10) band 63
+            when not sf and imm6 >= 32. return .error .unknown_opcode
+            sh : inst/ShiftKind = /unsafe/eraseAction (/refl/bitCast inst/ShiftKind (/instr/castWrap U8 sh_b))
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .rn = reg/gpReg sf false rn_id
+                .rm = reg/gpReg sf false rm_id
+                .shift = sh
+                .imm2 = /instr/castWrap U16 imm6
+            }
+
+        .add_sub_reg => do
+            sh_b = (w bshr 22) band 3
+            when sh_b == 3. return .error .unknown_opcode
+            imm6 = (w bshr 10) band 63
+            when not sf and imm6 >= 32. return .error .unknown_opcode
+            sh : inst/ShiftKind = /unsafe/eraseAction (/refl/bitCast inst/ShiftKind (/instr/castWrap U8 sh_b))
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .rn = reg/gpReg sf false rn_id
+                .rm = reg/gpReg sf false rm_id
+                .shift = sh
+                .imm2 = /instr/castWrap U16 imm6
+            }
+
+        .add_sub_ext => do
+            rd_sp = s.aux band 1 != 0
+            rn_sp = s.aux band 2 != 0
+            opt_v = /instr/castWrap U8 ((w bshr 13) band 7)
+            imm3 = (w bshr 10) band 7
+            when imm3 > 4. return .error .unknown_opcode
+            rm_64 = sf and (opt_v == 3 or opt_v == 7)
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf rd_sp rd_id
+                .rn = reg/gpReg sf rn_sp rn_id
+                .rm = reg/gpReg rm_64 false rm_id
+                .extend = inst/extendFromU8 opt_v
+                .imm2 = /instr/castWrap U16 imm3
+            }
+
+        .add_sub_carry => .okay inst/Instruction{
+            .op = s.op
+            .rd = reg/gpReg sf false rd_id
+            .rn = reg/gpReg sf false rn_id
+            .rm = reg/gpReg sf false rm_id
+        }
+
+        .cond_cmp => do
+            cond = inst/condFromU8 (/instr/castWrap U8 ((w bshr 12) band 15))
+            nzcv = /instr/castWrap U16 (w band 15)
+            if s.aux == 1.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rn = reg/gpReg sf false rn_id
+                    .imm = I64 rm_id
+                    .imm2 = nzcv
+                    .cond = cond
+                }
+            else
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rn = reg/gpReg sf false rn_id
+                    .rm = reg/gpReg sf false rm_id
+                    .imm2 = nzcv
+                    .cond = cond
+                }
+
+        .cond_sel => do
+            cond = inst/condFromU8 (/instr/castWrap U8 ((w bshr 12) band 15))
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/gpReg sf false rd_id
+                .rn = reg/gpReg sf false rn_id
+                .rm = reg/gpReg sf false rm_id
+                .cond = cond
+            }
+
+        .dp_1src => .okay inst/Instruction{
+            .op = s.op
+            .rd = reg/gpReg sf false rd_id
+            .rn = reg/gpReg sf false rn_id
+        }
+
+        .dp_2src => do
+            if s.aux == 1.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg false false rd_id
+                    .rn = reg/gpReg false false rn_id
+                    .rm = reg/gpReg false false rm_id
+                }
+            else if s.aux == 2.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg false false rd_id
+                    .rn = reg/gpReg false false rn_id
+                    .rm = reg/gpReg true false rm_id
+                }
+            else
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg sf false rd_id
+                    .rn = reg/gpReg sf false rn_id
+                    .rm = reg/gpReg sf false rm_id
+                }
+
+        .dp_3src => do
+            if s.aux == 1.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg true false rd_id
+                    .rn = reg/gpReg false false rn_id
+                    .rm = reg/gpReg false false rm_id
+                    .ra = reg/gpReg true false ra_id
+                }
+            else if s.aux == 2.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg true false rd_id
+                    .rn = reg/gpReg true false rn_id
+                    .rm = reg/gpReg true false rm_id
+                }
+            else
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg sf false rd_id
+                    .rn = reg/gpReg sf false rn_id
+                    .rm = reg/gpReg sf false rm_id
+                    .ra = reg/gpReg sf false ra_id
+                }
+
+        .fp_1src => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg wb rd_id
+                .rn = reg/fpReg wb rn_id
+            }
+
+        .fp_cvt => do
+            src_ft = (w bshr 22) band 3
+            dst_ft = (w bshr 15) band 3
+            when src_ft == dst_ft. return .error .unknown_opcode
+            src_w = fpWidthFromType src_ft orelse return .error .unknown_opcode
+            dst_w = fpWidthFromType dst_ft orelse return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg dst_w rd_id
+                .rn = reg/fpReg src_w rn_id
+            }
+
+        .fp_2src => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg wb rd_id
+                .rn = reg/fpReg wb rn_id
+                .rm = reg/fpReg wb rm_id
+            }
+
+        .fp_3src => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg wb rd_id
+                .rn = reg/fpReg wb rn_id
+                .rm = reg/fpReg wb rm_id
+                .ra = reg/fpReg wb ra_id
+            }
+
+        .fp_cmp => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            if s.aux == 1 or s.aux == 2.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rn = reg/fpReg wb rn_id
+                }
+            else
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rn = reg/fpReg wb rn_id
+                    .rm = reg/fpReg wb rm_id
+                }
+
+        .fp_ccmp => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            cond = inst/condFromU8 (/instr/castWrap U8 ((w bshr 12) band 15))
+            .okay inst/Instruction{
+                .op = s.op
+                .rn = reg/fpReg wb rn_id
+                .rm = reg/fpReg wb rm_id
+                .imm2 = /instr/castWrap U16 (w band 15)
+                .cond = cond
+            }
+
+        .fp_csel => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            cond = inst/condFromU8 (/instr/castWrap U8 ((w bshr 12) band 15))
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg wb rd_id
+                .rn = reg/fpReg wb rn_id
+                .rm = reg/fpReg wb rm_id
+                .cond = cond
+            }
+
+        .fp_imm => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg wb rd_id
+                .imm = I64 ((w bshr 13) band 0xFF)
+            }
+
+        .fp_int => do
+            ft = (w bshr 22) band 3
+            when ft > 1. return .error .unknown_opcode
+            wb = if ft == 0. U16 32 else U16 64
+            if s.aux == 0 or s.aux == 2.
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/fpReg wb rd_id
+                    .rn = reg/gpReg sf false rn_id
+                }
+            else
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg sf false rd_id
+                    .rn = reg/fpReg wb rn_id
+                }
+
+        .simd_3same => do
+            q = (w bshr 30) band 1
+            sz = (w bshr 22) band 3
+            arr = decodeArrInt q sz (s.aux == 0) orelse return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .rm = reg/vecReg rm_id
+                .arr = arr
+            }
+
+        .simd_3same_bit => do
+            q = (w bshr 30) band 1
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .rm = reg/vecReg rm_id
+                .arr = if q == 0. .b8 else .b16
+            }
+
+        .simd_3same_fp => do
+            q = (w bshr 30) band 1
+            sz = (w bshr 22) band 1
+            arr = decodeArrFp q sz orelse return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .rm = reg/vecReg rm_id
+                .arr = arr
+            }
+
+        .simd_2misc => do
+            q = (w bshr 30) band 1
+            sz = (w bshr 22) band 3
+            arr = decodeArrInt q sz true orelse return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .arr = arr
+            }
+
+        .simd_2misc_byte => do
+            q = (w bshr 30) band 1
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .arr = if q == 0. .b8 else .b16
+            }
+
+        .simd_2misc_fp => do
+            q = (w bshr 30) band 1
+            sz = (w bshr 22) band 1
+            arr = decodeArrFp q sz orelse return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .arr = arr
+            }
+
+        .simd_across => do
+            q = (w bshr 30) band 1
+            sz = (w bshr 22) band 3
+            when sz == 2 and q == 0. return .error .unknown_opcode
+            arr = decodeArrInt q sz false orelse return .error .unknown_opcode
+            wb : U16 = if sz == 0. 8 else if sz == 1. 16 else 32
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/fpReg wb rd_id
+                .rn = reg/vecReg rn_id
+                .arr = arr
+            }
+
+        .simd_perm => do
+            q = (w bshr 30) band 1
+            sz = (w bshr 22) band 3
+            arr = decodeArrInt q sz true orelse return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .rm = reg/vecReg rm_id
+                .arr = arr
+            }
+
+        .simd_ext => do
+            q = (w bshr 30) band 1
+            imm4 = (w bshr 11) band 15
+            when q == 0 and imm4 >= 8. return .error .unknown_opcode
+            .okay inst/Instruction{
+                .op = s.op
+                .rd = reg/vecReg rd_id
+                .rn = reg/vecReg rn_id
+                .rm = reg/vecReg rm_id
+                .imm = I64 imm4
+                .arr = if q == 0. .b8 else .b16
+            }
+
+        .simd_copy => do
+            q = (w bshr 30) band 1
+            imm5 = (w bshr 16) band 31
+            when imm5 == 0. return .error .unknown_opcode
+            ;; Trailing zero count of `imm5` gives element log2 size (`0=B, 1=H, 2=S, 3=D`).
+            tz = /bits/ctz imm5
+            when tz > 3. return .error .unknown_opcode
+            lane = /instr/castWrap U16 (imm5 bshr (tz + 1))
+            if s.aux == 0.
+                when lane != 0. return .error .unknown_opcode
+                arr = decodeArrInt q tz true orelse return .error .unknown_opcode
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/vecReg rd_id
+                    .rn = reg/gpReg (tz == 3) false rn_id
+                    .arr = arr
+                }
+            else if s.aux == 1 or s.aux == 2.
+                when
+                    s.aux == 1
+                    (tz == 3 and q == 0) or (tz < 3 and q == 1)
+                .
+                    return .error .unknown_opcode
+                when s.aux == 2 and (tz == 3 or (tz == 2 and q == 0)). return .error .unknown_opcode
+                arr : reg/Arrangement = if tz == 0. .b16 else if tz == 1. .h8 else if tz == 2. .s4 else .d2
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/gpReg (q == 1) false rd_id
+                    .rn = reg/vecReg rn_id
+                    .imm2 = lane
+                    .arr = arr
+                }
+            else
+                arr : reg/Arrangement = if tz == 0. .b16 else if tz == 1. .h8 else if tz == 2. .s4 else .d2
+                .okay inst/Instruction{
+                    .op = s.op
+                    .rd = reg/vecReg rd_id
+                    .rn = reg/gpReg (tz == 3) false rn_id
+                    .imm2 = lane
+                    .arr = arr
+                }
+
+;;; Decodes a single 32-bit AArch64 instruction word.
+public decode = fun word: U32 -> /ctrl/Result inst/DecodeError inst/Instruction.
+    specs_arr = local tbl/specs
+    n = specs_arr.len
+    i = local USize 0
+    while i < n.
+        s = specs_arr[i]
+        when word band s.mask == s.bits.
+            match decodeWithSpec s word.
+                .okay ix => return .okay ix
+                .error e => when e == .invalid_bitmask. return .error e
+        i <- i + 1
+    .error .unknown_opcode
+
+;;; Decodes a single 4-byte little-endian AArch64 instruction from `bytes[0 ..< 4]`.
+public decodeBytes = fun bytes: ptr $R slice U8 -> /ctrl/Result inst/DecodeError inst/Instruction
+    with [/mem/Read R].
+        when bytes.len < 4. return .error .truncated
+        decode (/bits/readLeU32 bytes 0)
+
+;;; Stateful streaming AArch64 disassembler over a byte slice.
+public Disassembler = fun R: Region -> Type.
+    newtype struct {
+        .bytes: ptr R slice U8
+        .pos: USize = 0
+        .base_pc: U64 = 0
+    } with
+        public init = fun bytes: ptr R slice U8, base_pc: U64 -> Self.
+            Self{ .bytes = bytes, .pos = 0, .base_pc = base_pc }
+
+        public offset = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.pos
+
+        public remaining = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.bytes.len - self.pos
+
+        public next = fun self: ptr $Rs Self -> opt (/ctrl/Result inst/DecodeError inst/DecodedItem)
+            with [/mem/ReadWrite Rs, /mem/Read R].
+                when self.pos >= self.bytes.len. return null
+                when self.pos + 4 > self.bytes.len. return .error .truncated
+                off = self.pos
+                w = /bits/readLeU32 self.bytes off
+                self.pos <- off + 4
+                match decode w.
+                    .okay ix => .okay inst/DecodedItem{
+                        .offset = off
+                        .pc = /instr/addWrap U64 self.base_pc (U64 off)
+                        .word = w
+                        .inst = ix
+                    }
+                    .error e => .error e
+
+;;; Convenience constructor inferring the input slice region `R`.
+public disassembler = fun bytes: ptr $R slice U8, base_pc: U64 -> Disassembler R.
+    (Disassembler R).init bytes base_pc

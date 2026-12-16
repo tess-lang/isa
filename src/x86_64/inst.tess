@@ -1,0 +1,619 @@
+;;; Structured `x86_64` instruction representation, operands, errors, and formatting options.
+
+reg = ~/x86_64/reg
+bits = ~/x86_64/bits
+
+;;; Mnemonic tag identifying every supported `x86_64` instruction.
+public Tag = enum [/attr/backing U16] {
+    ;; Data movement, conversion & stack
+    .mov = 0
+    .movabs = 1
+    .movzx = 2
+    .movsx = 3
+    .movsxd = 4
+    .lea = 5
+    .xchg = 6
+    .bswap = 7
+    .movbe = 8
+    .push = 9
+    .pop = 10
+    .pushf = 11
+    .popf = 12
+    .enter = 13
+    .leave = 14
+    .cbw = 15
+    .cwde = 16
+    .cdqe = 17
+    .cwd = 18
+    .cdq = 19
+    .cqo = 20
+
+    ;; Conditional moves (0x0F 0x40..0x4F)
+    .cmovo = 21
+    .cmovno = 22
+    .cmovb = 23
+    .cmovae = 24
+    .cmove = 25
+    .cmovne = 26
+    .cmovbe = 27
+    .cmova = 28
+    .cmovs = 29
+    .cmovns = 30
+    .cmovp = 31
+    .cmovnp = 32
+    .cmovl = 33
+    .cmovge = 34
+    .cmovle = 35
+    .cmovg = 36
+
+    ;; Integer ALU, multiply/divide, shifts, rotates & bit manipulation
+    .add = 37
+    .adc = 38
+    .sub = 39
+    .sbb = 40
+    .and = 41
+    .or = 42
+    .xor = 43
+    .cmp = 44
+    .test = 45
+    .inc = 46
+    .dec = 47
+    .neg = 48
+    .not = 49
+    .mul = 50
+    .imul = 51
+    .div = 52
+    .idiv = 53
+    .shl = 54
+    .shr = 55
+    .sar = 56
+    .rol = 57
+    .ror = 58
+    .rcl = 59
+    .rcr = 60
+    .shld = 61
+    .shrd = 62
+    .bt = 63
+    .bts = 64
+    .btr = 65
+    .btc = 66
+    .bsf = 67
+    .bsr = 68
+    .popcnt = 69
+    .lzcnt = 70
+    .tzcnt = 71
+    .crc32 = 72
+
+    ;; Conditional byte set (0x0F 0x90..0x9F)
+    .seto = 73
+    .setno = 74
+    .setb = 75
+    .setae = 76
+    .sete = 77
+    .setne = 78
+    .setbe = 79
+    .seta = 80
+    .sets = 81
+    .setns = 82
+    .setp = 83
+    .setnp = 84
+    .setl = 85
+    .setge = 86
+    .setle = 87
+    .setg = 88
+
+    ;; BMI1 & BMI2 (VEX-encoded)
+    .andn = 89
+    .bextr = 90
+    .blsi = 91
+    .blsmsk = 92
+    .blsr = 93
+    .bzhi = 94
+    .mulx = 95
+    .pdep = 96
+    .pext = 97
+    .rorx = 98
+    .sarx = 99
+    .shlx = 100
+    .shrx = 101
+
+    ;; Atomics & memory barriers
+    .cmpxchg = 102
+    .cmpxchg8b = 103
+    .cmpxchg16b = 104
+    .xadd = 105
+    .mfence = 106
+    .lfence = 107
+    .sfence = 108
+    .pause = 109
+
+    ;; Control flow & string instructions
+    .jmp = 110
+    .jo = 111
+    .jno = 112
+    .jb = 113
+    .jae = 114
+    .je = 115
+    .jne = 116
+    .jbe = 117
+    .ja = 118
+    .js = 119
+    .jns = 120
+    .jp = 121
+    .jnp = 122
+    .jl = 123
+    .jge = 124
+    .jle = 125
+    .jg = 126
+    .jrcxz = 127
+    .loop = 128
+    .loope = 129
+    .loopne = 130
+    .call = 131
+    .ret = 132
+    .nop = 133
+    .endbr64 = 134
+    .movsb = 135
+    .movsw = 136
+    .movsd_str = 137
+    .movsq = 138
+    .stosb = 139
+    .stosw = 140
+    .stosd = 141
+    .stosq = 142
+    .scasb = 143
+    .scasw = 144
+    .scasd = 145
+    .scasq = 146
+    .cmpsb = 147
+    .cmpsw = 148
+    .cmpsd_str = 149
+    .cmpsq = 150
+    .cld = 151
+    .std = 152
+
+    ;; System, traps & flags
+    .int3 = 153
+    .int = 154
+    .ud2 = 155
+    .syscall = 156
+    .sysret = 157
+    .cpuid = 158
+    .rdtsc = 159
+    .rdtscp = 160
+    .xgetbv = 161
+    .hlt = 162
+    .clc = 163
+    .stc = 164
+    .cmc = 165
+    .lahf = 166
+    .sahf = 167
+
+    ;; SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2 data movement
+    .movaps = 168
+    .movups = 169
+    .movapd = 170
+    .movupd = 171
+    .movss = 172
+    .movsd = 173
+    .movdqa = 174
+    .movdqu = 175
+    .movd = 176
+    .movq = 177
+    .movhlps = 178
+    .movlhps = 179
+    .movlps = 180
+    .movhps = 181
+    .movlpd = 182
+    .movhpd = 183
+    .movmskps = 184
+    .movmskpd = 185
+    .pmovmskb = 186
+    .lddqu = 187
+    .ldmxcsr = 188
+    .stmxcsr = 189
+
+    ;; SSE / SSE2 / SSE4.1 floating-point arithmetic, logic & compare
+    .addss = 190
+    .addsd = 191
+    .addps = 192
+    .addpd = 193
+    .subss = 194
+    .subsd = 195
+    .subps = 196
+    .subpd = 197
+    .mulss = 198
+    .mulsd = 199
+    .mulps = 200
+    .mulpd = 201
+    .divss = 202
+    .divsd = 203
+    .divps = 204
+    .divpd = 205
+    .sqrtss = 206
+    .sqrtsd = 207
+    .sqrtps = 208
+    .sqrtpd = 209
+    .minss = 210
+    .minsd = 211
+    .minps = 212
+    .minpd = 213
+    .maxss = 214
+    .maxsd = 215
+    .maxps = 216
+    .maxpd = 217
+    .roundss = 218
+    .roundsd = 219
+    .roundps = 220
+    .roundpd = 221
+    .andps = 222
+    .andpd = 223
+    .andnps = 224
+    .andnpd = 225
+    .orps = 226
+    .orpd = 227
+    .xorps = 228
+    .xorpd = 229
+    .ucomiss = 230
+    .ucomisd = 231
+    .comiss = 232
+    .comisd = 233
+    .cmpss = 234
+    .cmpsd = 235
+    .cmpps = 236
+    .cmppd = 237
+
+    ;; SSE / SSE2 conversions
+    .cvtsi2ss = 238
+    .cvtsi2sd = 239
+    .cvtss2si = 240
+    .cvtsd2si = 241
+    .cvttss2si = 242
+    .cvttsd2si = 243
+    .cvtss2sd = 244
+    .cvtsd2ss = 245
+    .cvtps2pd = 246
+    .cvtpd2ps = 247
+    .cvtdq2ps = 248
+    .cvtdq2pd = 249
+    .cvtps2dq = 250
+    .cvtpd2dq = 251
+    .cvttps2dq = 252
+    .cvttpd2dq = 253
+
+    ;; SSE2 / SSSE3 / SSE4.1 / SSE4.2 packed integer & shuffle/extract/insert
+    .paddb = 254
+    .paddw = 255
+    .paddd = 256
+    .paddq = 257
+    .paddsb = 258
+    .paddsw = 259
+    .paddusb = 260
+    .paddusw = 261
+    .psubb = 262
+    .psubw = 263
+    .psubd = 264
+    .psubq = 265
+    .psubsb = 266
+    .psubsw = 267
+    .psubusb = 268
+    .psubusw = 269
+    .pmullw = 270
+    .pmulld = 271
+    .pmulhw = 272
+    .pmulhuw = 273
+    .pmuludq = 274
+    .pand = 275
+    .pandn = 276
+    .por = 277
+    .pxor = 278
+    .psllw = 279
+    .pslld = 280
+    .psllq = 281
+    .pslldq = 282
+    .psrlw = 283
+    .psrld = 284
+    .psrlq = 285
+    .psrldq = 286
+    .psraw = 287
+    .psrad = 288
+    .pcmpeqb = 289
+    .pcmpeqw = 290
+    .pcmpeqd = 291
+    .pcmpeqq = 292
+    .pcmpgtb = 293
+    .pcmpgtw = 294
+    .pcmpgtd = 295
+    .pcmpgtq = 296
+    .pminub = 297
+    .pmaxub = 298
+    .pminsw = 299
+    .pmaxsw = 300
+    .pminsb = 301
+    .pmaxsb = 302
+    .pminuw = 303
+    .pmaxuw = 304
+    .pminsd = 305
+    .pmaxsd = 306
+    .pminud = 307
+    .pmaxud = 308
+    .pshufd = 309
+    .pshufhw = 310
+    .pshuflw = 311
+    .pshufb = 312
+    .shufps = 313
+    .shufpd = 314
+    .punpcklbw = 315
+    .punpcklwd = 316
+    .punpckldq = 317
+    .punpcklqdq = 318
+    .punpckhbw = 319
+    .punpckhwd = 320
+    .punpckhdq = 321
+    .punpckhqdq = 322
+    .unpcklps = 323
+    .unpckhps = 324
+    .unpcklpd = 325
+    .unpckhpd = 326
+    .packsswb = 327
+    .packssdw = 328
+    .packuswb = 329
+    .packusdw = 330
+    .pextrb = 331
+    .pextrw = 332
+    .pextrd = 333
+    .pextrq = 334
+    .pinsrb = 335
+    .pinsrw = 336
+    .pinsrd = 337
+    .pinsrq = 338
+    .pmovsxbw = 339
+    .pmovsxbd = 340
+    .pmovsxbq = 341
+    .pmovsxwd = 342
+    .pmovsxwq = 343
+    .pmovsxdq = 344
+    .pmovzxbw = 345
+    .pmovzxbd = 346
+    .pmovzxbq = 347
+    .pmovzxwd = 348
+    .pmovzxwq = 349
+    .pmovzxdq = 350
+    .ptest = 351
+}
+
+public tag_count : USize = 352
+
+;;; Converts a raw `U16` discriminant (`0..351`) into a `Tag`.
+public tagFromRaw = fun raw: U16 -> opt Tag.
+    if USize raw < tag_count.
+        /unsafe/eraseAction (/refl/bitCast Tag raw)
+    else
+        null
+
+;;; Returns the raw `U16` discriminant of `t`.
+public tagToRaw = fun t: Tag -> U16.
+    U16 t
+
+;;; Memory operand access width qualifier.
+public MemSize = enum [/attr/backing U8] {
+    .none = 0
+    .byte = 1
+    .word = 2
+    .dword = 3
+    .qword = 4
+    .xmmword = 5
+}
+
+;;; Returns the bit width (`0`, `8`, `16`, `32`, `64`, or `128`) of a `MemSize`.
+public memSizeBits = fun s: MemSize -> U16.
+    match s.
+        .none => 0
+        .byte => 8
+        .word => 16
+        .dword => 32
+        .qword => 64
+        .xmmword => 128
+
+;;; Converts a bit width (`0`, `8`, `16`, `32`, `64`, `128`) into a `MemSize`.
+public memSizeFromBits = fun w: U16 -> MemSize.
+    if w == 8. .byte
+    else if w == 16. .word
+    else if w == 32. .dword
+    else if w == 64. .qword
+    else if w == 128. .xmmword
+    else .none
+
+;;; Memory addressing operand (`[seg: base + index*scale + disp]`).
+public Mem = newtype struct {
+    ;;; Optional base register (`rax..r15`, `eax..r15d`, or `rip`).
+    .base: opt reg/Register = null
+    ;;; Optional index register (never `rsp` or `esp`).
+    .index: opt reg/Register = null
+    ;;; SIB index scale multiplier (`1`, `2`, `4`, or `8`).
+    .scale: U8 = 1
+    ;;; Signed 32-bit displacement in bytes.
+    .disp: I32 = 0
+    ;;; Optional segment override register (`fs`, `gs`, etc.).
+    .seg: opt reg/Register = null
+    ;;; Explicit memory access size (`byte`/`word`/`dword`/`qword`/`xmmword`/`none`).
+    .size: MemSize = .none
+    ;;; True when 32-bit address size override (`0x67`) is active.
+    .addr_size_32: Bool = false
+} with
+    /ops/Eq.derive Self
+
+    ;;; Builds a base + displacement memory operand (`[base + disp]`).
+    public baseDisp = fun size: MemSize, base: reg/Register, disp: I32 -> Self.
+        Self{ .base = base, .disp = disp, .size = size }
+
+    ;;; Builds a RIP-relative memory operand (`[rip + disp]`).
+    public ripRel = fun size: MemSize, disp: I32 -> Self.
+        Self{ .base = .rip, .disp = disp, .size = size }
+
+    ;;; Builds a base + index*scale + disp memory operand.
+    public sib = fun
+        size: MemSize
+        base: opt reg/Register
+        index: reg/Register
+        scale: U8
+        disp: I32
+    -> Self.
+        Self{ .base = base, .index = index, .scale = scale, .disp = disp, .size = size }
+
+;;; Discriminant kind for an `Operand` (also mirrored in the C API).
+public OperandKind = enum [/attr/backing U8] {
+    .none = 0
+    .reg = 1
+    .mem = 2
+    .imm = 3
+    .rel = 4
+}
+
+;;; Single instruction operand.
+public Operand = newtype union [/attr/tagged] {
+    .none: ()
+    .reg: reg/Register
+    .mem: Mem
+    .imm: I64
+    .rel: I32
+} with
+    /ops/Eq.derive Self
+
+    ;;; Returns the `OperandKind` tag of `self`.
+    public kind = fun self: Self -> OperandKind.
+        match self.
+            .none => .none
+            .reg _ => .reg
+            .mem _ => .mem
+            .imm _ => .imm
+            .rel _ => .rel
+
+;;; Decoded or constructed `x86_64` instruction.
+public Instruction = newtype struct {
+    ;;; Mnemonic tag.
+    .tag: Tag = .nop
+    ;;; Legacy prefix bitmask (`bits/PFX_*`).
+    .prefixes: U16 = 0
+    ;;; Number of active operands (`0..4`).
+    .op_count: U8 = 0
+    ;;; Operand array (slots `0 ..< op_count` are valid).
+    .ops: array 4 Operand = [.none, .none, .none, .none]
+} with
+    instance /ops/Eq Self.
+        eq = fun a: Self, b: Self -> Bool.
+            when a.tag != b.tag or a.prefixes != b.prefixes or a.op_count != b.op_count.
+                return false
+            i = local USize 0
+            n = USize a.op_count
+            while i < n.
+                when a.ops[i] != b.ops[i]. return false
+                i <- i + 1
+            true
+
+    ;;; Constructs a zero-operand instruction.
+    public zero = fun tag: Tag -> Self.
+        Self{ .tag = tag }
+
+    ;;; Constructs a one-operand instruction.
+    public unary = fun tag: Tag, op0: Operand -> Self.
+        Self{ .tag = tag, .op_count = 1, .ops = [op0, .none, .none, .none] }
+
+    ;;; Constructs a two-operand instruction.
+    public binary = fun tag: Tag, op0: Operand, op1: Operand -> Self.
+        Self{ .tag = tag, .op_count = 2, .ops = [op0, op1, .none, .none] }
+
+    ;;; Constructs a three-operand instruction.
+    public ternary = fun tag: Tag, op0: Operand, op1: Operand, op2: Operand -> Self.
+        Self{ .tag = tag, .op_count = 3, .ops = [op0, op1, op2, .none] }
+
+    ;;; Returns a copy of `self` with legacy `pfx` flags added.
+    public withPrefix = fun self: Self, pfx: U16 -> Self.
+        out = local self
+        out.prefixes <- out.prefixes bor pfx
+        out
+
+;;; Fixed-capacity encoded instruction bytes (at most 15 bytes per Intel SDM).
+public EncodedBytes = newtype struct {
+    ;;; Raw encoded machine code bytes (`data[0 ..< len]`).
+    .data: array 15 U8 = [U8 0] ** 15
+    ;;; Number of valid encoded bytes (`0..15`).
+    .len: U8 = 0
+} with
+    instance /ops/Eq Self.
+        eq = fun a: Self, b: Self -> Bool.
+            when a.len != b.len. return false
+            i = local USize 0
+            n = USize a.len
+            while i < n.
+                when a.data[i] != b.data[i]. return false
+                i <- i + 1
+            true
+
+    ;;; Returns a slice over the active encoded bytes.
+    public slice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+        n = USize self.len
+        self.data[0 ..< n]
+
+;;; Result of decoding a single `x86_64` instruction.
+public DecodeResult = struct {
+    ;;; Decoded structured instruction.
+    .inst: Instruction = Instruction{}
+    ;;; Number of bytes consumed (`1..15`).
+    .len: U8 = 0
+}
+
+;;; Item yielded by `Disassembler.next`.
+public DecodedItem = struct {
+    ;;; Byte offset from the start of the input slice.
+    .offset: USize = 0
+    ;;; Virtual address (`base_rip + offset`).
+    .rip: U64 = 0
+    ;;; Decoded instruction.
+    .inst: Instruction = Instruction{}
+    ;;; Consumed instruction byte length (`1..15`).
+    .len: U8 = 0
+}
+
+;;; Error produced by `x86_64` decoding.
+public DecodeError = enum [/attr/backing U8] {
+    .empty_input = 1
+    .truncated = 2
+    .too_long = 3
+    .unknown_opcode = 4
+    .invalid_prefix = 5
+    .invalid_modrm = 6
+    .invalid_vex = 7
+}
+
+;;; Error produced by `x86_64` encoding.
+public EncodeError = enum [/attr/backing U8] {
+    .unsupported_encoding = 1
+    .invalid_operand = 2
+    .invalid_prefix = 3
+    .high8_with_rex = 4
+    .invalid_memory = 5
+    .immediate_out_of_range = 6
+    .instruction_too_long = 7
+    .buffer_too_small = 8
+}
+
+;;; Disassembly syntax flavor.
+public Syntax = enum [/attr/backing U8] {
+    .intel = 0
+    .att = 1
+}
+
+;;; Options controlling `x86_64` text disassembly formatting.
+public FormatOptions = struct {
+    ;;; Output syntax flavor (Intel by default).
+    .syntax: Syntax = .intel
+    ;;; Optional instruction start address (used to display absolute branch targets).
+    .rip: opt U64 = null
+    ;;; Optional instruction byte length (added to `.rip` for relative target calculation).
+    .inst_len: U8 = 0
+    ;;; Prefix hexadecimal literals with `0x`.
+    .hex_prefix: Bool = true
+    ;;; Emit uppercase hex digits when true.
+    .uppercase_hex: Bool = false
+}

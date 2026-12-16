@@ -1,0 +1,154 @@
+;;; Bitpacked x86_64 wire framing structures (`Rex`, `ModRm`, `Sib`, `Vex2`, `Vex3`) and legacy prefix flags.
+
+public U1 = /comptime/bitInt false 1
+public U2 = /comptime/bitInt false 2
+public U3 = /comptime/bitInt false 3
+public U4 = /comptime/bitInt false 4
+public U5 = /comptime/bitInt false 5
+
+;;; Legacy prefix bitflags carried on a decoded or constructed `Instruction`.
+public PFX_NONE : U16 = 0
+public PFX_LOCK : U16 = 1 bshl 0
+public PFX_REPNE : U16 = 1 bshl 1
+public PFX_REP : U16 = 1 bshl 2
+public PFX_OPSIZE : U16 = 1 bshl 3
+public PFX_ADDRSIZE : U16 = 1 bshl 4
+public PFX_SEG_ES : U16 = 1 bshl 5
+public PFX_SEG_CS : U16 = 1 bshl 6
+public PFX_SEG_SS : U16 = 1 bshl 7
+public PFX_SEG_DS : U16 = 1 bshl 8
+public PFX_SEG_FS : U16 = 1 bshl 9
+public PFX_SEG_GS : U16 = 1 bshl 10
+
+;;; REX prefix byte (`0100 W R X B`, `0x40..0x4F`).
+public Rex = struct [/attr/bitpacked] {
+    .b: U1 = 0
+    .x: U1 = 0
+    .r: U1 = 0
+    .w: U1 = 0
+    .fixed: U4 = 4
+}
+
+;;; ModRM byte (`mod:2 | reg:3 | rm:3`).
+public ModRm = struct [/attr/bitpacked] {
+    .rm: U3 = 0
+    .reg: U3 = 0
+    .mod: U2 = 0
+}
+
+;;; SIB byte (`scale:2 | index:3 | base:3`).
+public Sib = struct [/attr/bitpacked] {
+    .base: U3 = 0
+    .index: U3 = 0
+    .scale: U2 = 0
+}
+
+;;; Second byte of a 2-byte VEX prefix (`0xC5`: `~R:1 | ~vvvv:4 | L:1 | pp:2`).
+public Vex2Byte1 = struct [/attr/bitpacked] {
+    .pp: U2 = 0
+    .l: U1 = 0
+    .vvvv: U4 = 15
+    .r: U1 = 1
+}
+
+;;; Second byte of a 3-byte VEX prefix (`0xC4`: `~R:1 | ~X:1 | ~B:1 | mmmmm:5`).
+public Vex3Byte1 = struct [/attr/bitpacked] {
+    .mmmmm: U5 = 1
+    .b: U1 = 1
+    .x: U1 = 1
+    .r: U1 = 1
+}
+
+;;; Third byte of a 3-byte VEX prefix (`W:1 | ~vvvv:4 | L:1 | pp:2`).
+public Vex3Byte2 = struct [/attr/bitpacked] {
+    .pp: U2 = 0
+    .l: U1 = 0
+    .vvvv: U4 = 15
+    .w: U1 = 0
+}
+
+;;; Encodes a `Rex` bitpacked struct to its raw byte representation.
+public rexToU8 = fun r: Rex -> U8.
+    /unsafe/eraseAction (/refl/bitCast U8 r)
+
+;;; Decodes a raw REX byte (`0x40..0x4F`) into a `Rex` struct.
+public rexFromU8 = fun b: U8 -> Rex.
+    /unsafe/eraseAction (/refl/bitCast Rex b)
+
+;;; Encodes a `ModRm` bitpacked struct to its raw byte representation.
+public modRmToU8 = fun m: ModRm -> U8.
+    /unsafe/eraseAction (/refl/bitCast U8 m)
+
+;;; Decodes a raw ModRM byte into a `ModRm` struct.
+public modRmFromU8 = fun b: U8 -> ModRm.
+    /unsafe/eraseAction (/refl/bitCast ModRm b)
+
+;;; Encodes a `Sib` bitpacked struct to its raw byte representation.
+public sibToU8 = fun s: Sib -> U8.
+    /unsafe/eraseAction (/refl/bitCast U8 s)
+
+;;; Decodes a raw SIB byte into a `Sib` struct.
+public sibFromU8 = fun b: U8 -> Sib.
+    /unsafe/eraseAction (/refl/bitCast Sib b)
+
+;;; Encodes a `Vex2Byte1` struct to its raw byte representation.
+public vex2Byte1ToU8 = fun v: Vex2Byte1 -> U8.
+    /unsafe/eraseAction (/refl/bitCast U8 v)
+
+;;; Decodes a raw byte into a `Vex2Byte1` struct.
+public vex2Byte1FromU8 = fun b: U8 -> Vex2Byte1.
+    /unsafe/eraseAction (/refl/bitCast Vex2Byte1 b)
+
+;;; Encodes a `Vex3Byte1` struct to its raw byte representation.
+public vex3Byte1ToU8 = fun v: Vex3Byte1 -> U8.
+    /unsafe/eraseAction (/refl/bitCast U8 v)
+
+;;; Decodes a raw byte into a `Vex3Byte1` struct.
+public vex3Byte1FromU8 = fun b: U8 -> Vex3Byte1.
+    /unsafe/eraseAction (/refl/bitCast Vex3Byte1 b)
+
+;;; Encodes a `Vex3Byte2` struct to its raw byte representation.
+public vex3Byte2ToU8 = fun v: Vex3Byte2 -> U8.
+    /unsafe/eraseAction (/refl/bitCast U8 v)
+
+;;; Decodes a raw byte into a `Vex3Byte2` struct.
+public vex3Byte2FromU8 = fun b: U8 -> Vex3Byte2.
+    /unsafe/eraseAction (/refl/bitCast Vex3Byte2 b)
+
+;;; Builds a `Rex` byte from boolean flags.
+public makeRex = fun w: Bool, r: Bool, x: Bool, b: Bool -> Rex.
+    Rex{
+        .b = if b. 1 else 0
+        .x = if x. 1 else 0
+        .r = if r. 1 else 0
+        .w = if w. 1 else 0
+        .fixed = 4
+    }
+
+;;; Builds a `ModRm` byte from numeric `mod` (`0..3`), `reg` (`0..7`), and `rm` (`0..7`).
+public makeModRm = fun mod: U8, reg: U8, rm: U8 -> ModRm.
+    ModRm{
+        .rm = /instr/castWrap U3 rm
+        .reg = /instr/castWrap U3 reg
+        .mod = /instr/castWrap U2 mod
+    }
+
+;;; Builds a `Sib` byte from numeric `scale` (`0..3`), `index` (`0..7`), and `base` (`0..7`).
+public makeSib = fun scale: U8, index: U8, base: U8 -> Sib.
+    Sib{
+        .base = /instr/castWrap U3 base
+        .index = /instr/castWrap U3 index
+        .scale = /instr/castWrap U2 scale
+    }
+
+;;; Converts a scale multiplier (`1`, `2`, `4`, `8`) to its 2-bit SIB encoding (`0..3`).
+public scaleToBits = fun s: U8 -> opt U8.
+    if s == 1. 0
+    else if s == 2. 1
+    else if s == 4. 2
+    else if s == 8. 3
+    else null
+
+;;; Converts a 2-bit SIB scale encoding (`0..3`) to its multiplier (`1`, `2`, `4`, `8`).
+public bitsToScale = fun b: U8 -> U8.
+    U8 1 bshl (b band 3)

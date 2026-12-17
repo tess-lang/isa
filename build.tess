@@ -240,6 +240,7 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
     cc1.arg "-Wall"
     cc1.arg "-Wextra"
     cc1.arg "-Werror"
+    cc1.arg "-Wpedantic"
     when not is_win and not is_mac. cc1.arg "-no-pie"
     cc1.arg "-I"
     cc1.arg (inc_dir.slice ())
@@ -275,6 +276,7 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
         cc2.arg "-Wall"
         cc2.arg "-Wextra"
         cc2.arg "-Werror"
+        cc2.arg "-Wpedantic"
         cc2.arg "-I"
         cc2.arg (inc_dir.slice ())
         cc2.arg (c_src.slice ())
@@ -290,6 +292,30 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
         r2 = local (/process/Command R).init (exe_shared.slice ())
         defer r2.deinit ()
         ctx.runChecked @r2 "shared C11 consumer failed"
+
+    cxx_bin : opt ptr 'Constant slice U8 = if ctx.hasTool "c++". "c++"
+        else if ctx.hasTool "g++". "g++"
+        else if ctx.hasTool "clang++". "clang++"
+        else null
+    when cxx_bin is val cxx.
+        cpp_chk = local ctx.outPath "bin/cpp_header_chk.cpp"
+        defer cpp_chk.deinit ()
+        cpp_obj = local ctx.outPath "bin/cpp_header_chk.o"
+        defer cpp_obj.deinit ()
+        /fs/writeBytes R (cpp_chk.slice ()) "#include \"x86_64.h\"\n#include \"aarch64.h\"\nstatic_assert(sizeof(X86_64Reg) == 1, \"X86_64Reg width\");\nstatic_assert(sizeof(Aarch64Op) == 2, \"Aarch64Op width\");\nconst char* chk_isa(const X86_64Inst* x, const Aarch64Inst* a) {\n    return x ? x86_64_tag_name(x86_64_inst_tag(x)) : aarch64_op_name(aarch64_inst_op(a));\n}\n"
+        ccx = local (/process/Command R).init cxx
+        defer ccx.deinit ()
+        ccx.arg "-std=c++17"
+        ccx.arg "-Wall"
+        ccx.arg "-Wextra"
+        ccx.arg "-Werror"
+        ccx.arg "-c"
+        ccx.arg "-I"
+        ccx.arg (inc_dir.slice ())
+        ccx.arg (cpp_chk.slice ())
+        ccx.arg "-o"
+        ccx.arg (cpp_obj.slice ())
+        ctx.runChecked @ccx "C++17 dual-ISA header check failed"
 
 private checkTarget = fun
     ctx: ptr $R (/build/BuildCtx R)

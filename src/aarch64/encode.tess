@@ -886,12 +886,11 @@ private encodeWithSpec = fun s: tbl/EncodingSpec, ix: inst/Instruction -> /ctrl/
 
 ;;; Encodes a single AArch64 instruction into its 32-bit hardware word.
 public encode = fun ix: inst/Instruction -> /ctrl/Result inst/EncodeError U32.
-    specs_arr = local tbl/specs
-    n = specs_arr.len
+    n = tbl/specs.len
     i = local USize 0
     last_err = local inst/EncodeError .unsupported_op
     while i < n.
-        s = specs_arr[i]
+        s = tbl/specs[i]
         when s.op == ix.op.
             match encodeWithSpec s ix.
                 .okay w => return .okay w

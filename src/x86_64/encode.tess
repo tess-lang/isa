@@ -507,16 +507,16 @@ private encodeWithDesc = fun
 ;;; Encodes a single `x86_64` instruction into `EncodedBytes` (`1..15` bytes).
 public encode = fun ix: inst/Instruction -> /ctrl/Result inst/EncodeError inst/EncodedBytes.
     when ix.op_count > 4. return .error .invalid_operand
-    descs = local tbl/encodings
-    n = descs.len
+    n = tbl/encodings.len
     i = local USize 0
     last_err = local inst/EncodeError .unsupported_encoding
     while i < n.
-        d = descs[i]
-        when matchDesc d ix is val op_w.
-            match encodeWithDesc d ix op_w.
-                .okay bytes => return .okay bytes
-                .error e => last_err <- e
+        d = tbl/encodings[i]
+        when d.tag == ix.tag.
+            when matchDesc d ix is val op_w.
+                match encodeWithDesc d ix op_w.
+                    .okay bytes => return .okay bytes
+                    .error e => last_err <- e
         i <- i + 1
     .error last_err
 

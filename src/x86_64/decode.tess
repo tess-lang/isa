@@ -429,14 +429,16 @@ public decode = fun bytes: ptr $R slice U8 -> /ctrl/Result inst/DecodeError inst
         has_mrm = pos < bytes.len
         mrm_peek : U8 = if has_mrm. bytes[pos] else 0
 
-        ;; Locate matching descriptor in the single-source-of-truth table.
-        descs = local tbl/encodings
+        ;; Locate matching descriptor in the single-source-of-truth table via direct `.rodata` indexing.
         found_idx : opt USize = local null
-        tn = descs.len
+        tn = tbl/encodings.len
         ti = local USize 0
         while ti < tn.
-            d = descs[ti]
-            when matchCandidate d map opc is_vex vex_pp has_66 rep_pfx rex_w rex_b has_mrm mrm_peek.
+            d = tbl/encodings[ti]
+            when
+                d.map == map
+                matchCandidate d map opc is_vex vex_pp has_66 rep_pfx rex_w rex_b has_mrm mrm_peek
+            .
                 found_idx <- ti
                 break
             ti <- ti + 1
@@ -446,14 +448,14 @@ public decode = fun bytes: ptr $R slice U8 -> /ctrl/Result inst/DecodeError inst
             when not has_mrm.
                 tj = local USize 0
                 while tj < tn.
-                    dj = descs[tj]
+                    dj = tbl/encodings[tj]
                     opc_ok = if dj.flags band tbl/F_PLUS_RD != 0. opc band 0xF8 == dj.opcode else opc == dj.opcode
                     when dj.map == map and opc_ok and tbl/descHasModRm dj.
                         return .error .truncated
                     tj <- tj + 1
             return .error .unknown_opcode
 
-        d = descs[idx]
+        d = tbl/encodings[idx]
         when is_vex and d.op_en == .rm_vex_i and vex_vvvv != 0.
             return .error .invalid_vex
 

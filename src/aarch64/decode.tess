@@ -798,11 +798,10 @@ private decodeWithSpec = fun s: tbl/EncodingSpec, w: U32 -> /ctrl/Result inst/De
 
 ;;; Decodes a single 32-bit AArch64 instruction word.
 public decode = fun word: U32 -> /ctrl/Result inst/DecodeError inst/Instruction.
-    specs_arr = local tbl/specs
-    n = specs_arr.len
+    n = tbl/specs.len
     i = local USize 0
     while i < n.
-        s = specs_arr[i]
+        s = tbl/specs[i]
         when word band s.mask == s.bits.
             match decodeWithSpec s word.
                 .okay ix => return .okay ix

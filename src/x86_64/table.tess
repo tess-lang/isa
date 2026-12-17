@@ -865,3 +865,60 @@ public encodingCount = fun () -> USize.
 ;;; Returns the `idx`-th encoding descriptor from `encodings`.
 public encodingAt = fun idx: USize -> EncodingDesc.
     encodings[idx]
+
+;;; Contiguous slice range inside `encodings` for a single `inst/Tag`.
+public TagRange = struct {
+    .start: U16 = 0
+    .len: U16 = 0
+}
+
+private tr = fun start: U16, len: U16 -> TagRange.
+    TagRange{ .start = start, .len = len }
+
+;;; O(1) static lookup table mapping `U16 tag` to its contiguous range in `encodings`.
+public tag_ranges : array 352 TagRange = [
+    tr 0 9, tr 9 1, tr 10 2, tr 12 2, tr 14 2, tr 16 1, tr 20 3, tr 23 1
+    tr 24 2, tr 26 4, tr 30 2, tr 32 1, tr 33 1, tr 34 1, tr 35 1, tr 36 1
+    tr 37 1, tr 38 1, tr 39 1, tr 40 1, tr 41 1, tr 42 1, tr 43 1, tr 44 1
+    tr 45 1, tr 46 1, tr 47 1, tr 48 1, tr 49 1, tr 50 1, tr 51 1, tr 52 1
+    tr 53 1, tr 54 1, tr 55 1, tr 56 1, tr 57 1, tr 58 9, tr 76 9, tr 103 9
+    tr 85 9, tr 94 9, tr 67 9, tr 112 9, tr 121 9, tr 130 6, tr 136 2, tr 138 2
+    tr 142 2, tr 140 2, tr 144 2, tr 146 5, tr 151 2, tr 153 2, tr 179 6, tr 185 6
+    tr 191 6, tr 155 6, tr 161 6, tr 167 6, tr 173 6, tr 197 2, tr 199 2, tr 201 2
+    tr 203 2, tr 205 2, tr 207 2, tr 210 1, tr 212 1, tr 213 1, tr 211 1, tr 209 1
+    tr 214 4, tr 218 1, tr 219 1, tr 220 1, tr 221 1, tr 222 1, tr 223 1, tr 224 1
+    tr 225 1, tr 226 1, tr 227 1, tr 228 1, tr 229 1, tr 230 1, tr 231 1, tr 232 1
+    tr 233 1, tr 234 1, tr 235 1, tr 236 1, tr 237 1, tr 238 1, tr 239 1, tr 240 1
+    tr 241 1, tr 242 1, tr 243 1, tr 244 1, tr 245 1, tr 246 1, tr 247 2, tr 249 1
+    tr 250 1, tr 251 2, tr 254 1, tr 253 1, tr 255 1, tr 17 1, tr 256 3, tr 267 2
+    tr 269 2, tr 271 2, tr 273 2, tr 275 2, tr 277 2, tr 279 2, tr 281 2, tr 283 2
+    tr 285 2, tr 287 2, tr 289 2, tr 291 2, tr 293 2, tr 295 2, tr 297 2, tr 263 1
+    tr 266 1, tr 265 1, tr 264 1, tr 259 2, tr 261 2, tr 18 2, tr 299 1, tr 300 1
+    tr 301 1, tr 302 1, tr 303 1, tr 304 1, tr 305 1, tr 306 1, tr 307 1, tr 308 1
+    tr 309 1, tr 310 1, tr 311 1, tr 312 1, tr 313 1, tr 314 1, tr 315 1, tr 316 1
+    tr 317 1, tr 318 1, tr 319 1, tr 320 1, tr 321 1, tr 322 1, tr 323 1, tr 324 1
+    tr 325 1, tr 326 1, tr 327 1, tr 328 1, tr 329 1, tr 330 1, tr 331 1, tr 332 1
+    tr 341 2, tr 333 2, tr 343 2, tr 335 2, tr 337 2, tr 339 2, tr 345 2, tr 347 2
+    tr 349 2, tr 351 4, tr 355 1, tr 360 1, tr 356 2, tr 361 2, tr 358 2, tr 363 2
+    tr 365 1, tr 366 1, tr 367 1, tr 368 1, tr 369 1, tr 370 1, tr 385 1, tr 386 1
+    tr 383 1, tr 384 1, tr 393 1, tr 394 1, tr 391 1, tr 392 1, tr 389 1, tr 390 1
+    tr 387 1, tr 388 1, tr 401 1, tr 402 1, tr 399 1, tr 400 1, tr 373 1, tr 374 1
+    tr 371 1, tr 372 1, tr 397 1, tr 398 1, tr 395 1, tr 396 1, tr 405 1, tr 406 1
+    tr 403 1, tr 404 1, tr 417 1, tr 418 1, tr 415 1, tr 416 1, tr 375 1, tr 376 1
+    tr 377 1, tr 378 1, tr 379 1, tr 380 1, tr 381 1, tr 382 1, tr 407 1, tr 408 1
+    tr 409 1, tr 410 1, tr 413 1, tr 414 1, tr 411 1, tr 412 1, tr 419 1, tr 420 1
+    tr 423 1, tr 424 1, tr 421 1, tr 422 1, tr 427 1, tr 428 1, tr 425 1, tr 426 1
+    tr 429 1, tr 432 1, tr 430 1, tr 433 1, tr 431 1, tr 434 1, tr 435 1, tr 436 1
+    tr 437 1, tr 438 1, tr 439 1, tr 440 1, tr 441 1, tr 442 1, tr 443 1, tr 444 1
+    tr 445 1, tr 446 1, tr 447 1, tr 448 1, tr 449 1, tr 450 1, tr 451 1, tr 452 1
+    tr 453 1, tr 454 1, tr 455 1, tr 456 1, tr 457 1, tr 458 1, tr 459 1, tr 460 2
+    tr 462 2, tr 464 2, tr 466 1, tr 467 2, tr 469 2, tr 471 2, tr 473 1, tr 474 2
+    tr 476 2, tr 478 1, tr 479 1, tr 480 1, tr 481 1, tr 482 1, tr 483 1, tr 484 1
+    tr 485 1, tr 486 1, tr 487 1, tr 488 1, tr 489 1, tr 490 1, tr 491 1, tr 492 1
+    tr 493 1, tr 494 1, tr 495 1, tr 496 1, tr 497 1, tr 498 1, tr 499 1, tr 500 1
+    tr 501 1, tr 502 1, tr 503 1, tr 504 1, tr 505 1, tr 506 1, tr 507 1, tr 508 1
+    tr 509 1, tr 510 1, tr 511 1, tr 512 1, tr 513 1, tr 514 1, tr 515 1, tr 516 1
+    tr 517 1, tr 518 1, tr 519 1, tr 520 1, tr 521 2, tr 523 1, tr 524 1, tr 525 1
+    tr 526 1, tr 527 1, tr 528 1, tr 529 1, tr 530 1, tr 531 1, tr 532 1, tr 533 1
+    tr 534 1, tr 535 1, tr 536 1, tr 537 1, tr 538 1, tr 539 1, tr 540 1, tr 541 1
+]

@@ -551,7 +551,7 @@ public EncodedBytes = newtype struct {
             true
 
     ;;; Returns a slice over the active encoded bytes.
-    public slice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+    public \slice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
         n = USize self.len
         self.data[0 ..< n]
 

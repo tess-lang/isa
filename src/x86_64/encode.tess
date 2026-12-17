@@ -102,7 +102,21 @@ private inferWidthFromOp = fun spec: tbl/OpSpec, op: inst/Operand -> U16.
             _ => 0
         _ => 0
 
-private inferOpWidth = fun d: tbl/EncodingDesc, ix: inst/Instruction -> U16.
+private rexByte = fun w: Bool, r: Bool, x: Bool, b: Bool -> U8.
+    v = local U8 0x40
+    when w. v <- v bor 8
+    when r. v <- v bor 4
+    when x. v <- v bor 2
+    when b. v <- v bor 1
+    v
+
+private modRmByte = fun mod_v: U8, reg_v: U8, rm_v: U8 -> U8.
+    ((mod_v band 3) bshl 6) bor ((reg_v band 7) bshl 3) bor (rm_v band 7)
+
+private sibByte = fun scale_v: U8, idx_v: U8, base_v: U8 -> U8.
+    ((scale_v band 3) bshl 6) bor ((idx_v band 7) bshl 3) bor (base_v band 7)
+
+private inferOpWidth = fun d: tbl/EncodingDesc, ix: ptr $Ri inst/Instruction -> U16 with [/mem/Read Ri].
     w0 = inferWidthFromOp d.op0 ix.ops[0]
     when w0 != 0. return w0
     w1 = inferWidthFromOp d.op1 ix.ops[1]
@@ -204,7 +218,7 @@ private matchOpSpec = fun spec: tbl/OpSpec, op: inst/Operand, op_w: U16 -> Bool.
         .fix_cl => op is .reg r and r == .cl
         .fix_imm1 => op is .imm v and v == 1
 
-private matchDesc = fun d: tbl/EncodingDesc, ix: inst/Instruction -> opt U16.
+private matchDesc = fun d: tbl/EncodingDesc, ix: ptr $Ri inst/Instruction -> opt U16 with [/mem/Read Ri].
     when d.tag != ix.tag. return null
     when d.flags band tbl/F_DECODE_ONLY != 0. return null
     when tbl/descOpCount d != ix.op_count. return null
@@ -229,16 +243,16 @@ private emitModRmMem = fun
     out: ptr $R inst/EncodedBytes
 -> Bool with [/mem/ReadWrite R].
     when m.base is val b, b == .rip.
-        unless pushByte out (bits/modRmToU8 (bits/makeModRm 0 reg_field 5)). return false
+        unless pushByte out (modRmByte 0 reg_field 5). return false
         return pushLe32 out (/instr/castWrap U32 m.disp)
 
     scale_bits = bits/scaleToBits m.scale orelse return false
 
     match m.base.
         null => do
-            unless pushByte out (bits/modRmToU8 (bits/makeModRm 0 reg_field 4)). return false
+            unless pushByte out (modRmByte 0 reg_field 4). return false
             idx_enc = if m.index is val idx. reg/regEnc idx else U8 4
-            unless pushByte out (bits/sibToU8 (bits/makeSib scale_bits idx_enc 5)). return false
+            unless pushByte out (sibByte scale_bits idx_enc 5). return false
             pushLe32 out (/instr/castWrap U32 m.disp)
         val b => do
             b_enc = reg/regEnc b
@@ -247,10 +261,10 @@ private emitModRmMem = fun
                 else if m.disp >= -128 and m.disp <= 127. 1
                 else 2
             rm_field : U8 = if need_sib. 4 else b_enc
-            unless pushByte out (bits/modRmToU8 (bits/makeModRm mod_val reg_field rm_field)). return false
+            unless pushByte out (modRmByte mod_val reg_field rm_field). return false
             when need_sib.
                 idx_enc = if m.index is val idx. reg/regEnc idx else U8 4
-                unless pushByte out (bits/sibToU8 (bits/makeSib scale_bits idx_enc b_enc)). return false
+                unless pushByte out (sibByte scale_bits idx_enc b_enc). return false
             if mod_val == 1.
                 pushByte out (/instr/castWrap U8 m.disp)
             else if mod_val == 2.
@@ -279,9 +293,9 @@ private emitImmForSpec = fun spec: tbl/OpSpec, op: inst/Operand, op_w: U16, out:
 
 private encodeWithDesc = fun
     d: tbl/EncodingDesc
-    ix: inst/Instruction
+    ix: ptr $Ri inst/Instruction
     op_w: U16
--> /ctrl/Result inst/EncodeError inst/EncodedBytes.
+-> /ctrl/Result inst/EncodeError inst/EncodedBytes with [/mem/Read Ri].
     ;; Validate legacy prefixes against descriptor permissions.
     has_lock = ix.prefixes band bits/PFX_LOCK != 0
     has_rep = ix.prefixes band bits/PFX_REP != 0
@@ -294,61 +308,61 @@ private encodeWithDesc = fun
     when has_repne.
         when d.flags band tbl/F_REPNEABLE == 0. return .error .invalid_prefix
 
-    ;; Resolve operand slots for ModRM.reg, ModRM.rm, VEX.vvvv, and +rd.
-    reg_op : opt inst/Operand = local null
-    rm_op : opt inst/Operand = local null
-    vvvv_op : opt inst/Operand = local null
-    plus_op : opt inst/Operand = local null
-    imm0_idx : opt USize = local null
-    imm1_idx : opt USize = local null
+    ;; Resolve operand slot indices (`0..2`, or `0xFF` = absent) without copying Operand unions.
+    reg_idx = local U8 0xFF
+    rm_idx = local U8 0xFF
+    vvvv_idx = local U8 0xFF
+    plus_idx = local U8 0xFF
+    imm0_idx = local U8 0xFF
+    imm1_idx = local U8 0xFF
 
     match d.op_en.
         .zo => ()
-        .o => plus_op <- ix.ops[0]
+        .o => plus_idx <- 0
         .oi => do
-            plus_op <- ix.ops[0]
+            plus_idx <- 0
             imm0_idx <- 1
-        .xchg_o => plus_op <- ix.ops[0]
+        .xchg_o => plus_idx <- 0
         .i_acc => imm0_idx <- 1
         .i0 | .d => imm0_idx <- 0
         .ii => do
             imm0_idx <- 0
             imm1_idx <- 1
         .mr => do
-            rm_op <- ix.ops[0]
-            reg_op <- ix.ops[1]
+            rm_idx <- 0
+            reg_idx <- 1
         .rm => do
-            reg_op <- ix.ops[0]
-            rm_op <- ix.ops[1]
+            reg_idx <- 0
+            rm_idx <- 1
         .mi => do
-            rm_op <- ix.ops[0]
+            rm_idx <- 0
             imm0_idx <- 1
-        .m | .m1 | .mc => rm_op <- ix.ops[0]
+        .m | .m1 | .mc => rm_idx <- 0
         .rmi => do
-            reg_op <- ix.ops[0]
-            rm_op <- ix.ops[1]
+            reg_idx <- 0
+            rm_idx <- 1
             imm0_idx <- 2
         .mri => do
-            rm_op <- ix.ops[0]
-            reg_op <- ix.ops[1]
+            rm_idx <- 0
+            reg_idx <- 1
             imm0_idx <- 2
         .mrc => do
-            rm_op <- ix.ops[0]
-            reg_op <- ix.ops[1]
+            rm_idx <- 0
+            reg_idx <- 1
         .rvm => do
-            reg_op <- ix.ops[0]
-            vvvv_op <- ix.ops[1]
-            rm_op <- ix.ops[2]
+            reg_idx <- 0
+            vvvv_idx <- 1
+            rm_idx <- 2
         .rmv => do
-            reg_op <- ix.ops[0]
-            rm_op <- ix.ops[1]
-            vvvv_op <- ix.ops[2]
+            reg_idx <- 0
+            rm_idx <- 1
+            vvvv_idx <- 2
         .vm => do
-            vvvv_op <- ix.ops[0]
-            rm_op <- ix.ops[1]
+            vvvv_idx <- 0
+            rm_idx <- 1
         .rm_vex_i => do
-            reg_op <- ix.ops[0]
-            rm_op <- ix.ops[1]
+            reg_idx <- 0
+            rm_idx <- 1
             imm0_idx <- 2
 
     ;; Collect REX / VEX bits, segment override, address size override, and high-8 checks.
@@ -361,18 +375,18 @@ private encodeWithDesc = fun
     seg_byte = local prefixFlagToSeg ix.prefixes
     addr32 = local ix.prefixes band bits/PFX_ADDRSIZE != 0
 
-    when reg_op is val .reg r.
+    when reg_idx != 0xFF, ix.ops[USize reg_idx] is .reg r.
         when reg/regIsHigh8 r. has_high8 <- true
         when reg/regNeedsRex r. force_rex <- true
         when reg/regIsExt r. rex_r <- true
 
-    when plus_op is val .reg r.
+    when plus_idx != 0xFF, ix.ops[USize plus_idx] is .reg r.
         when reg/regIsHigh8 r. has_high8 <- true
         when reg/regNeedsRex r. force_rex <- true
         when reg/regIsExt r. rex_b <- true
 
-    when rm_op is val rop.
-        match rop.
+    when rm_idx != 0xFF.
+        match ix.ops[USize rm_idx].
             .reg r => do
                 when reg/regIsHigh8 r. has_high8 <- true
                 when reg/regNeedsRex r. force_rex <- true
@@ -388,8 +402,9 @@ private encodeWithDesc = fun
                     when reg/regIsExt idx. rex_x <- true
             _ => ()
 
+    is_vex = tbl/descIsVex d
     need_rex = rex_w or rex_r or rex_x or rex_b or force_rex
-    when has_high8 and (need_rex or tbl/descIsVex d).
+    when has_high8 and (need_rex or is_vex).
         return .error .high8_with_rex
 
     out = local inst/EncodedBytes{}
@@ -406,7 +421,7 @@ private encodeWithDesc = fun
     when addr32.
         unless pushByte @out 0x67. return .error .instruction_too_long
 
-    if tbl/descIsVex d.
+    if is_vex.
         mmmmm : U8 = match d.map.
             .vex_0f => 1
             .vex_0f38 => 2
@@ -417,33 +432,18 @@ private encodeWithDesc = fun
             .pf3 => 2
             .pf2 => 3
             _ => 0
-        vvvv_id : U8 = if vvvv_op is val .reg vr. reg/regId vr else 0
+        vvvv_id : U8 = if vvvv_idx != 0xFF, ix.ops[USize vvvv_idx] is .reg vr. reg/regId vr else 0
         inv_vvvv = bnot vvvv_id band 0xF
         if mmmmm == 1 and not rex_x and not rex_b and not rex_w.
             unless pushByte @out 0xC5. return .error .instruction_too_long
-            v2 = bits/Vex2Byte1{
-                .pp = /instr/castWrap bits/U2 pp
-                .l = 0
-                .vvvv = /instr/castWrap bits/U4 inv_vvvv
-                .r = if rex_r. 0 else 1
-            }
-            unless pushByte @out (bits/vex2Byte1ToU8 v2). return .error .instruction_too_long
+            b1 : U8 = ((if rex_r. U8 0 else U8 1) bshl 7) bor (inv_vvvv bshl 3) bor (pp band 3)
+            unless pushByte @out b1. return .error .instruction_too_long
         else
             unless pushByte @out 0xC4. return .error .instruction_too_long
-            v3_1 = bits/Vex3Byte1{
-                .mmmmm = /instr/castWrap bits/U5 mmmmm
-                .b = if rex_b. 0 else 1
-                .x = if rex_x. 0 else 1
-                .r = if rex_r. 0 else 1
-            }
-            v3_2 = bits/Vex3Byte2{
-                .pp = /instr/castWrap bits/U2 pp
-                .l = 0
-                .vvvv = /instr/castWrap bits/U4 inv_vvvv
-                .w = if rex_w. 1 else 0
-            }
-            unless pushByte @out (bits/vex3Byte1ToU8 v3_1). return .error .instruction_too_long
-            unless pushByte @out (bits/vex3Byte2ToU8 v3_2). return .error .instruction_too_long
+            b1 : U8 = ((if rex_r. U8 0 else U8 1) bshl 7) bor ((if rex_x. U8 0 else U8 1) bshl 6) bor ((if rex_b. U8 0 else U8 1) bshl 5) bor (mmmmm band 0x1F)
+            b2 : U8 = ((if rex_w. U8 1 else U8 0) bshl 7) bor (inv_vvvv bshl 3) bor (pp band 3)
+            unless pushByte @out b1. return .error .instruction_too_long
+            unless pushByte @out b2. return .error .instruction_too_long
     else
         ;; Mandatory SSE/string prefix or 16-bit operand-size override.
         emit_66 = d.mand == .p66 or d.size == .w16 or (op_w == 16 and (d.size == .scalable or d.size == .def64))
@@ -455,7 +455,7 @@ private encodeWithDesc = fun
             unless pushByte @out 0xF2. return .error .instruction_too_long
 
         when need_rex.
-            rb = bits/rexToU8 (bits/makeRex rex_w rex_r rex_x rex_b)
+            rb = rexByte rex_w rex_r rex_x rex_b
             unless pushByte @out rb. return .error .instruction_too_long
 
         match d.map.
@@ -471,7 +471,11 @@ private encodeWithDesc = fun
             _ => ()
 
     ;; Primary opcode byte (+rd when applicable).
-    opc : U8 = if d.flags band tbl/F_PLUS_RD != 0, plus_op is val .reg pr.
+    opc : U8 = if
+        d.flags band tbl/F_PLUS_RD != 0
+        plus_idx != 0xFF
+        ix.ops[USize plus_idx] is .reg pr
+    .
         d.opcode + reg/regEnc pr
     else
         d.opcode
@@ -483,42 +487,112 @@ private encodeWithDesc = fun
 
     when d.flags band tbl/F_EXACT_MODRM == 0 and tbl/descHasModRm d.
         reg_field : U8 = if d.ext != tbl/EXT_NONE. d.ext
-            else if reg_op is val .reg rr. reg/regEnc rr
+            else if reg_idx != 0xFF, ix.ops[USize reg_idx] is .reg rr. reg/regEnc rr
             else 0
-        when rm_op is val rop.
-            match rop.
+        when rm_idx != 0xFF.
+            match ix.ops[USize rm_idx].
                 .reg r => do
-                    mb = bits/modRmToU8 (bits/makeModRm 3 reg_field (reg/regEnc r))
+                    mb = modRmByte 3 reg_field (reg/regEnc r)
                     unless pushByte @out mb. return .error .instruction_too_long
                 .mem m => do
                     unless emitModRmMem reg_field m @out. return .error .instruction_too_long
                 _ => return .error .invalid_operand
 
     ;; Immediate / relative offset bytes.
-    when imm0_idx is val i0.
+    when imm0_idx != 0xFF.
+        i0 = USize imm0_idx
         spec0 = if i0 == 0. d.op0 else if i0 == 1. d.op1 else d.op2
         unless emitImmForSpec spec0 ix.ops[i0] op_w @out. return .error .instruction_too_long
-    when imm1_idx is val i1.
+    when imm1_idx != 0xFF.
+        i1 = USize imm1_idx
         spec1 = if i1 == 1. d.op1 else d.op2
         unless emitImmForSpec spec1 ix.ops[i1] op_w @out. return .error .instruction_too_long
 
     .okay out
 
-;;; Encodes a single `x86_64` instruction into `EncodedBytes` (`1..15` bytes).
-public encode = fun ix: inst/Instruction -> /ctrl/Result inst/EncodeError inst/EncodedBytes.
-    when ix.op_count > 4. return .error .invalid_operand
-    n = tbl/encodings.len
-    i = local USize 0
-    last_err = local inst/EncodeError .unsupported_encoding
-    while i < n.
-        d = tbl/encodings[i]
-        when d.tag == ix.tag.
+;;; Encodes a single `x86_64` instruction by pointer into `EncodedBytes` (`1..15` bytes).
+public encodePtr = fun ix: ptr $R inst/Instruction -> /ctrl/Result inst/EncodeError inst/EncodedBytes
+    with [/mem/Read R].
+        when ix.op_count > 4. return .error .invalid_operand
+        ;; Fast inline path for unprefixed `mov r64/r32, r64/r32` and `mov r64/r32 <-> [rbp+disp]` (most frequent SSA ops).
+        when ix.tag == .mov and ix.op_count == 2 and ix.prefixes == 0.
+            match ix.ops[0].
+                .reg dst => when reg/regIsGp dst.
+                    dw = reg/regWidth dst
+                    when dw == 64 or dw == 32.
+                        match ix.ops[1].
+                            .reg src => when reg/regIsGp src and reg/regWidth src == dw.
+                                out = local inst/EncodedBytes{}
+                                rw = dw == 64
+                                rr = reg/regIsExt src
+                                rb = reg/regIsExt dst
+                                when rw or rr or rb.
+                                    _ = pushByte @out (rexByte rw rr false rb)
+                                _ = pushByte @out 0x89
+                                _ = pushByte @out (modRmByte 3 (reg/regEnc src) (reg/regEnc dst))
+                                return .okay out
+                            .mem m => when
+                                (m.size == .none or inst/memSizeBits m.size == dw)
+                                m.seg == null and not m.addr_size_32 and m.index == null
+                                m.base is val mb, mb == .rbp
+                            .
+                                out = local inst/EncodedBytes{}
+                                rw = dw == 64
+                                rr = reg/regIsExt dst
+                                when rw or rr.
+                                    _ = pushByte @out (rexByte rw rr false false)
+                                _ = pushByte @out 0x8B
+                                if m.disp >= -128 and m.disp <= 127.
+                                    _ = pushByte @out (modRmByte 1 (reg/regEnc dst) 5)
+                                    _ = pushByte @out (/instr/castWrap U8 m.disp)
+                                else
+                                    _ = pushByte @out (modRmByte 2 (reg/regEnc dst) 5)
+                                    _ = pushLe32 @out (/instr/castWrap U32 m.disp)
+                                return .okay out
+                            _ => ()
+                .mem m => when
+                    m.seg == null and not m.addr_size_32 and m.index == null
+                    m.base is val mb, mb == .rbp
+                    ix.ops[1] is .reg src, reg/regIsGp src
+                .
+                    sw = reg/regWidth src
+                    when
+                        sw == 64 or sw == 32
+                        m.size == .none or inst/memSizeBits m.size == sw
+                    .
+                        out = local inst/EncodedBytes{}
+                        rw = sw == 64
+                        rr = reg/regIsExt src
+                        when rw or rr.
+                            _ = pushByte @out (rexByte rw rr false false)
+                        _ = pushByte @out 0x89
+                        if m.disp >= -128 and m.disp <= 127.
+                            _ = pushByte @out (modRmByte 1 (reg/regEnc src) 5)
+                            _ = pushByte @out (/instr/castWrap U8 m.disp)
+                        else
+                            _ = pushByte @out (modRmByte 2 (reg/regEnc src) 5)
+                            _ = pushLe32 @out (/instr/castWrap U32 m.disp)
+                        return .okay out
+                _ => ()
+        tag_idx = USize (U16 ix.tag)
+        when tag_idx >= inst/tag_count. return .error .unsupported_encoding
+        rng = tbl/tag_ranges[tag_idx]
+        i = local USize rng.start
+        end = i + USize rng.len
+        last_err = local inst/EncodeError .unsupported_encoding
+        while i < end.
+            d = tbl/encodings[i]
             when matchDesc d ix is val op_w.
                 match encodeWithDesc d ix op_w.
                     .okay bytes => return .okay bytes
                     .error e => last_err <- e
-        i <- i + 1
-    .error last_err
+            i <- i + 1
+        .error last_err
+
+;;; Encodes a single `x86_64` instruction into `EncodedBytes` (`1..15` bytes).
+public encode = fun ix: inst/Instruction -> /ctrl/Result inst/EncodeError inst/EncodedBytes.
+    ix_loc = local ix
+    encodePtr @ix_loc
 
 ;;; Encodes a single `x86_64` instruction directly into caller buffer `dst`, returning byte count.
 public encodeInto = fun

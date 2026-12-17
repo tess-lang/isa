@@ -305,3 +305,27 @@ test x86_64_prng_fuzz_decode_roundtrip = fun () -> () with [/ctrl/Err].
                 decoded_ok <- decoded_ok + 1
         iter <- iter + 1
     /testing/expect. decoded_ok > 100
+
+test tag_ranges_matches_encodings = fun () -> () with [/ctrl/Err].
+    tbl = ~/x86_64/table
+    starts = local [U16 0] ** 352
+    lens = local [U16 0] ** 352
+    n = tbl/encodingCount ()
+    i = local USize 0
+    while i < n.
+        d = tbl/encodingAt i
+        t = USize (U16 d.tag)
+        /testing/expect. t < 352
+        if lens[t] == 0.
+            starts[t] <- /instr/castWrap U16 i
+            lens[t] <- 1
+        else
+            /testing/expect. USize starts[t] + USize lens[t] == i
+            lens[t] <- lens[t] + 1
+        i <- i + 1
+    ti = local USize 0
+    while ti < 352.
+        r = tbl/tag_ranges[ti]
+        /testing/expect. r.start == starts[ti]
+        /testing/expect. r.len == lens[ti]
+        ti <- ti + 1

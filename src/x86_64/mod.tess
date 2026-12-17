@@ -29,6 +29,7 @@ public Syntax = inst/Syntax
 public FormatOptions = inst/FormatOptions
 
 public encode = enc/encode
+public encodePtr = enc/encodePtr
 public encodeInto = enc/encodeInto
 public decode = dec/decode
 public Disassembler = dec/Disassembler
